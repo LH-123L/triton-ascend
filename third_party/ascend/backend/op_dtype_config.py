@@ -345,7 +345,7 @@ OP_DTYPE_RULES = {
     },
     "cast": {
         "names": ["triton.language.cast"],
-        "tensor_args": [1],
+        "tensor_args": [0],
         "unsupported": {
             "a2a3": ["uint16", "uint32", "uint64", "fp64", "fp8e4m3", "fp8e5m2"],
             "a5": ["fp64"],
