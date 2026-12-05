@@ -974,7 +974,7 @@ def _retire_npu_artifact(cache, filename):
     FileCacheManager.put() replaces the entry with os.replace(), which deletes the
     old inode. On shared storage that stales the descriptors and mappings other
     nodes still hold on the artifact. Renaming the old entry away under a unique
-    name keeps it readable while put() publishes the rebuild under the real name.
+    name keeps it readable while the rebuild is published under the real name.
     """
     import uuid
 
@@ -984,6 +984,37 @@ def _retire_npu_artifact(cache, filename):
     except OSError:
         # No old entry, or it cannot be moved: let put() publish as before.
         pass
+
+
+def _publish_npu_artifact(cache, filename, data):
+    """Publish a rebuilt artifact without ever replacing an existing entry.
+
+    Hard-linking a fully written temporary file onto the target installs the new
+    inode in one step, or fails with FileExistsError when another node already
+    published the same key. Unlike os.replace(), it never unlinks the inode other
+    nodes may hold open, and unlike flock() it does not depend on NFS locking,
+    which is node-local on ``nolock`` mounts.
+    """
+    import uuid
+
+    temp_dir = os.path.join(cache.cache_dir, "tmp.pid_%d_%s" % (os.getpid(), uuid.uuid4()))
+    os.makedirs(temp_dir, exist_ok=True)
+    temp_path = os.path.join(temp_dir, filename)
+    target = os.path.join(cache.cache_dir, filename)
+    try:
+        with open(temp_path, "wb" if isinstance(data, bytes) else "w") as fp:
+            fp.write(data)
+        try:
+            os.link(temp_path, target)
+        except FileExistsError:
+            # A peer published this key first: keep its inode and reuse it.
+            pass
+        except OSError:
+            # Hard links are unsupported here: fall back to the replacing write.
+            return cache.put(data, filename, binary=True)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    return target
 
 
 def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
@@ -1011,7 +1042,7 @@ def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
         if path is not None:
             return path
         _retire_npu_artifact(cache, filename)
-        return cache.put(build(), filename, binary=True)
+        return _publish_npu_artifact(cache, filename, build())
 
 
 def _get_kernel_target(metadata: dict):

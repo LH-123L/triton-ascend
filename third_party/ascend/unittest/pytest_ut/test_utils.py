@@ -1,3 +1,4 @@
+import errno
 import os
 import platform
 import hashlib
@@ -6,6 +7,7 @@ import unittest
 import pytest
 from triton.backends.ascend.utils import (
     _get_or_build_npu_artifact,
+    _publish_npu_artifact,
     get_cann_version_file_hash,
     get_machine_arch,
 )
@@ -96,6 +98,37 @@ def test_get_or_build_npu_artifact_custom_manager_keeps_put_contract():
 
     assert _get_or_build_npu_artifact(manager, "npu_utils.so", lambda: b"so") == "/remote/npu_utils.so"
     assert manager.puts == [(b"so", "npu_utils.so", True)]
+
+
+def test_publish_npu_artifact_keeps_entry_published_by_peer(tmp_path):
+    cache = _file_cache_manager(tmp_path)
+    entry = os.path.join(cache.cache_dir, "npu_utils.so")
+    with open(entry, "wb") as fp:
+        fp.write(b"peer")
+    before = os.stat(entry)
+
+    # No lock is held: this is the concurrent cold build on a ``nolock`` mount.
+    result = _publish_npu_artifact(cache, "npu_utils.so", b"mine")
+
+    assert result == entry
+    assert os.stat(entry).st_ino == before.st_ino
+    with open(entry, "rb") as fp:
+        assert fp.read() == b"peer"
+    assert os.listdir(cache.cache_dir) == ["npu_utils.so"]
+
+
+def test_publish_npu_artifact_falls_back_to_put_without_hard_links(tmp_path):
+    cache = _file_cache_manager(tmp_path)
+    entry = os.path.join(cache.cache_dir, "npu_utils.so")
+
+    # utils.py and this test share the same ``os`` module object.
+    with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "hard links are not supported")):
+        result = _publish_npu_artifact(cache, "npu_utils.so", b"fallback")
+
+    assert result == entry
+    with open(entry, "rb") as fp:
+        assert fp.read() == b"fallback"
+    assert os.listdir(cache.cache_dir) == ["npu_utils.so"]
 
 
 @patch.object(platform, "machine")
