@@ -4,7 +4,7 @@
 2. Triton-shared (Progress and updates)
 3. Question about generic tensor descriptors
 
-# Meeting notes
+## Meeting notes
 
 ## Improving ILP (Instruction Level Parallelism) with Warp Specialization
 
@@ -113,7 +113,7 @@ Notes:
 
 Meta, Qualcomm and community
 
-### Questions
+### Questions on Triton-shared
 
 * Q> Future plans, what are the higher priority items you want to work on?
 * A> Many Triton kernel have memory access patterns  that can’t be detected. We don’t have fall back solutions (e.g. gather-scatter support). Need to wait for the MLIR pointer dialect to land so we can use it.  MxN loads pointer analysis fails if loads are contiguous. But rows may be contiguous so we can split analysis into multiple chunks (row scatter, row gather).
@@ -127,4 +127,4 @@ Meta, Qualcomm and community
 
 ## Minutes
 
-Recording link [here](https://www.youtube.com/watch?v=cIW6ZL_LmGc)
+[Meeting recording](https://www.youtube.com/watch?v=cIW6ZL_LmGc)

@@ -66,8 +66,8 @@ After a thorough review of the issue content:
 
 - Verify and apply the appropriate **issue type** label (`bug`, `feature request`, `RFC`, `question`, `documentation`, `installation`, `performance`, etc.).
 - Handle terminal states:
-    - For duplicates, apply the `duplicated` label, provide an explanation and a link to the existing issue or PR. If there are no further questions, close the issue.
-    - For invalid and wontfix reports, provide an explanation, apply the `invalid` or `wontfix` with `resolved` label, and close the issue. The issue creator can comment or request to reopen if they have further questions.
+  - For duplicates, apply the `duplicated` label, provide an explanation and a link to the existing issue or PR. If there are no further questions, close the issue.
+  - For invalid and wontfix reports, provide an explanation, apply the `invalid` or `wontfix` with `resolved` label, and close the issue. The issue creator can comment or request to reopen if they have further questions.
 - Once an issue marked `triage review` has been assessed and classified, replace that label with `triaged`.
 - Optionally apply a **priority** label (`high`, `medium`, or `low`).
 - If community contributions are welcome, apply `help wanted`. For well-scoped beginner-friendly tasks, also apply `good first issue`.

@@ -4,7 +4,7 @@
 2. Infrastructure for Triton performance tests - Sayce Falk (Google)
 3. What talks/tutorials/open discussions would you like to see at the 2025 Triton Developers' Summit? How can we help? Adnan Aziz (Meta)
 
-# Notes
+## Notes
 
 ## What are the plans for existing block pointer programming model? (Context: Intel GPU backend relies heavily on it and will need time to fully move to tensor descriptor programming model)
 
@@ -100,4 +100,4 @@ Speaker: Adnan Aziz (Meta)
 
 ### Minutes
 
-Recording link [here](https://youtu.be/W16BrXc5BYE)
+[Meeting recording](https://youtu.be/W16BrXc5BYE)

@@ -9,7 +9,7 @@
 
 ## Minutes
 
-Recording link [here](https://youtu.be/zoSY_WXHmF0)
+[Meeting recording](https://youtu.be/zoSY_WXHmF0)
 
 1. Triton developers’ summit update (Ofer Dekel, Microsoft)
     - 3rd Annual Triton Developer conference
@@ -120,6 +120,6 @@ Recording link [here](https://youtu.be/zoSY_WXHmF0)
 4. Open mic for other topics.
     - No additional topics.
 
-## Minutes
+## Recording
 
-Recording link [here](https://youtu.be/zoSY_WXHmF0)
+[Meeting recording](https://youtu.be/zoSY_WXHmF0)
