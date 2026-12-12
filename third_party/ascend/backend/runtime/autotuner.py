@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from torch import Tensor
 
 import triton
+import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton.runtime.autotuner import Autotuner, Config
@@ -60,6 +61,21 @@ from .dsl_analysis.vv_parser_options import (resolve_vv_parser_v2_enabled, resol
 from .utils import get_byte_per_numel, is_valid_axis_name, valid_axis_names
 from .ubtuner import UBTuner, get_origin_fn
 from .vector_axes import VectorAxes
+from .runtime_policy import (
+    ArgumentRoleSpec,
+    BoundedRuntimePolicyCache,
+    RuntimePolicyRegistry,
+    RuntimePolicyResult,
+)
+from .matmul_policy import try_create_automatic_matmul_policy
+
+
+DEFAULT_RUNTIME_POLICY_REGISTRY = RuntimePolicyRegistry()
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "cc-mm",
+    try_create_automatic_matmul_policy,
+    priority=100,
+)
 
 # Import CV autotune components
 from .cv_autotune.generators.cv_tile_generator import CVTileGenerator
@@ -78,6 +94,8 @@ _RESERVED_HINT_KEYS = {
 }
 _DEFAULT_HINT_NUM_STAGES = [1, 2]
 _DEFAULT_COMPILE_MODE = "simd_simt_template"
+_DEFAULT_RUNTIME_PLAN_CACHE_ENTRIES = 500
+_DEFAULT_RUNTIME_VARIANT_LIMIT = 64
 _FAILURE_DETAIL_MAX_LENGTH = 512
 
 
@@ -340,6 +358,13 @@ class AutoTilingTuner(Autotuner):
         cache_results=False,
         auto_profile_dir=None,
         hints=None,
+        specialize_runtime_args=None,
+        runtime_config_selector=None,
+        runtime_policy_version=None,
+        runtime_cache_max_entries=None,
+        runtime_arg_roles=None,
+        runtime_policy_selector=None,
+        runtime_variant_limit=None,
     ):
         """
         :param key: a list of argument names whose runtime value changes invalidate the autotune cache
@@ -347,6 +372,47 @@ class AutoTilingTuner(Autotuner):
         :type key: List[str]
         """
         _validate_reserved_npu_option_names(arg_names)
+        if runtime_policy_selector is None:
+            parsed_ast = None
+            try:
+                parsed_ast = fn.parse()
+            except Exception:
+                pass
+            if parsed_ast is not None:
+                automatic_policy = DEFAULT_RUNTIME_POLICY_REGISTRY.resolve(
+                    parsed_ast,
+                    arg_names,
+                    _get_constexpr_candidates_from_fn(fn),
+                )
+                if automatic_policy is not None:
+                    inferred_roles, runtime_policy_selector, automatic_version = automatic_policy
+                    if runtime_arg_roles is None:
+                        runtime_arg_roles = inferred_roles
+                    else:
+                        explicit_roles = ArgumentRoleSpec.from_value(arg_names, runtime_arg_roles)
+                        runtime_arg_roles = explicit_roles.merged_with(inferred_roles, arg_names)
+                    if runtime_policy_version is None:
+                        runtime_policy_version = automatic_version
+        self.specialize_runtime_args = self._validate_specialize_runtime_args(
+            arg_names, specialize_runtime_args
+        )
+        self._validate_runtime_specialization_key(key, self.specialize_runtime_args)
+        self._specialize_runtime_arg_indices = {
+            name: arg_names.index(name) for name in self.specialize_runtime_args
+        }
+        self.runtime_policy_version = self._validate_runtime_policy_version(runtime_policy_version)
+        self.runtime_cache_max_entries = self._validate_runtime_cache_max_entries(runtime_cache_max_entries)
+        self.runtime_arg_roles = ArgumentRoleSpec.from_value(arg_names, runtime_arg_roles)
+        self.runtime_policy_selector = self._validate_runtime_policy_selector(runtime_policy_selector)
+        self.runtime_variant_limit = self._validate_runtime_variant_limit(runtime_variant_limit)
+        self._validate_runtime_policy_mode()
+        plan_cache_entries = self.runtime_cache_max_entries or _DEFAULT_RUNTIME_PLAN_CACHE_ENTRIES
+        self._runtime_policy_cache = BoundedRuntimePolicyCache(plan_cache_entries)
+        self._runtime_compile_variants = set()
+        self.current_runtime_policy = None
+        prune_configs_by = self._install_runtime_config_selector(
+            prune_configs_by, runtime_config_selector
+        )
         hints = _remove_deprecated_npu_options(hints or {})
         configs = _normalize_user_configs(configs)
         _validate_user_hints(fn, hints)
@@ -373,6 +439,7 @@ class AutoTilingTuner(Autotuner):
             do_bench,
             cache_results=cache_results,
         )
+        self._configure_runtime_dynamic_jit_args()
         self.user_defined_do_bench = do_bench is not None
         self.hints = reserved_hints
         # Retain user hints to reconsider defaults when a launch supplies a mode.
@@ -434,6 +501,378 @@ class AutoTilingTuner(Autotuner):
         self._compile_failure_cache: Dict[Tuple, Dict[str, str]] = {}
         self._compile_failure_cache_lock = threading.Lock()
         self._cached_compile_failed_configs: List[Config] = []
+
+    @staticmethod
+    def _validate_specialize_runtime_args(arg_names, specialize_runtime_args) -> Tuple[str, ...]:
+        if specialize_runtime_args is None:
+            return ()
+        if not isinstance(specialize_runtime_args, (list, tuple)):
+            raise TypeError("specialize_runtime_args must be a list or tuple of kernel argument names")
+
+        names = tuple(specialize_runtime_args)
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("specialize_runtime_args must contain only strings")
+        if len(set(names)) != len(names):
+            raise ValueError("specialize_runtime_args cannot contain duplicate names")
+        unknown = sorted(set(names) - set(arg_names))
+        if unknown:
+            raise ValueError(
+                "specialize_runtime_args contains unknown kernel arguments: {}".format(
+                    ", ".join(unknown)
+                )
+            )
+        return names
+
+    @staticmethod
+    def _validate_runtime_specialization_key(key, specialize_runtime_args) -> None:
+        missing = [name for name in specialize_runtime_args if name not in key]
+        if missing:
+            raise ValueError(
+                "runtime-specialized arguments must also be present in the autotune key: {}".format(
+                    ", ".join(missing)
+                )
+            )
+
+    @staticmethod
+    def _install_runtime_config_selector(prune_configs_by, runtime_config_selector):
+        if runtime_config_selector is None:
+            return prune_configs_by
+        if not callable(runtime_config_selector):
+            raise TypeError("runtime_config_selector must be callable")
+
+        prune = dict(prune_configs_by or {})
+        existing = prune.get("early_config_prune")
+        if existing is not None and existing is not runtime_config_selector:
+            raise ValueError(
+                "runtime_config_selector conflicts with prune_configs_by['early_config_prune']"
+            )
+        prune["early_config_prune"] = runtime_config_selector
+        return prune
+
+    @staticmethod
+    def _validate_runtime_policy_version(runtime_policy_version):
+        if runtime_policy_version is None:
+            return None
+        if not isinstance(runtime_policy_version, (str, int)) or isinstance(runtime_policy_version, bool):
+            raise TypeError("runtime_policy_version must be a string or integer")
+        return runtime_policy_version
+
+    @staticmethod
+    def _validate_runtime_cache_max_entries(runtime_cache_max_entries):
+        if runtime_cache_max_entries is None:
+            return None
+        if (not isinstance(runtime_cache_max_entries, int)
+                or isinstance(runtime_cache_max_entries, bool)
+                or runtime_cache_max_entries <= 0):
+            raise ValueError("runtime_cache_max_entries must be a positive integer")
+        return runtime_cache_max_entries
+
+    @staticmethod
+    def _validate_runtime_policy_selector(runtime_policy_selector):
+        if runtime_policy_selector is not None and not callable(runtime_policy_selector):
+            raise TypeError("runtime_policy_selector must be callable")
+        return runtime_policy_selector
+
+    @staticmethod
+    def _validate_runtime_variant_limit(runtime_variant_limit):
+        if runtime_variant_limit is None:
+            return _DEFAULT_RUNTIME_VARIANT_LIMIT
+        if (not isinstance(runtime_variant_limit, int)
+                or isinstance(runtime_variant_limit, bool)
+                or runtime_variant_limit <= 0):
+            raise ValueError("runtime_variant_limit must be a positive integer")
+        return runtime_variant_limit
+
+    def _validate_runtime_policy_mode(self):
+        if self.runtime_policy_selector is None:
+            return
+        if self.runtime_arg_roles.is_empty:
+            raise ValueError("runtime_policy_selector requires non-empty runtime_arg_roles")
+        overlap = sorted(set(self.specialize_runtime_args) & set(self.runtime_arg_roles.dynamic_names))
+        if overlap:
+            raise ValueError(
+                "runtime policy shape/stride arguments cannot also use exact specialization: {}".format(
+                    ", ".join(overlap)
+                )
+            )
+
+    def _configure_runtime_dynamic_jit_args(self):
+        """Keep shape/stride roles out of Triton's native specialization key."""
+        if self.runtime_policy_selector is None:
+            return
+        jit_fn = self.fn
+        while not hasattr(jit_fn, "params") and hasattr(jit_fn, "fn"):
+            jit_fn = jit_fn.fn
+        params = getattr(jit_fn, "params", None)
+        if params is None:
+            raise TypeError(
+                "runtime shape/stride roles require a JIT function with parameter metadata"
+            )
+        for name in self.runtime_arg_roles.dynamic_names:
+            index = self.arg_names.index(name)
+            param = params[index]
+            if param.is_constexpr:
+                raise ValueError(
+                    f"runtime policy argument '{name}' cannot be declared tl.constexpr"
+                )
+            param.do_not_specialize = True
+            param.do_not_specialize_on_alignment = True
+
+    def _resolve_runtime_policy(self, all_args):
+        if self.runtime_policy_selector is None:
+            self.current_runtime_policy = None
+            return None
+        signature = self.runtime_arg_roles.runtime_signature(all_args)
+        policy = self._runtime_policy_cache.get(signature)
+        if policy is None:
+            policy = self.runtime_policy_selector(dict(self.nargs), **{
+                name: value for name, value in all_args.items() if name not in self.nargs
+            })
+            if not isinstance(policy, RuntimePolicyResult):
+                raise TypeError("runtime_policy_selector must return RuntimePolicyResult")
+            self._runtime_policy_cache.put(signature, policy)
+        compile_fragment = policy.compile_key_fragment
+        if compile_fragment not in self._runtime_compile_variants:
+            if len(self._runtime_compile_variants) >= self.runtime_variant_limit:
+                raise RuntimeError(
+                    "runtime policy exceeded its finite compile-variant limit "
+                    f"({self.runtime_variant_limit}); refusing shape-dependent binary growth"
+                )
+            self._runtime_compile_variants.add(compile_fragment)
+        self.current_runtime_policy = policy
+        return policy
+
+    def _filter_runtime_policy_configs(self, configs):
+        policy = self.current_runtime_policy
+        if policy is None:
+            return configs
+        variants = policy.candidates or (policy.variant,)
+        if not any(variant.options for variant in variants):
+            return configs
+        matched = []
+        for variant in variants:
+            variant_matches = [
+                config for config in configs
+                if variant.matches_config_options(config.all_kwargs())
+            ]
+            if variant_matches:
+                for config in variant_matches:
+                    if config not in matched:
+                        matched.append(config)
+            elif variant.materialize_config:
+                config = self._materialize_runtime_policy_config(variant)
+                if config not in matched:
+                    matched.append(config)
+        if not matched:
+            raise ValueError(
+                "runtime policy variant {!r} does not match any autotune config".format(
+                    policy.variant.template_id
+                )
+            )
+        return matched
+
+    @staticmethod
+    def _materialize_runtime_policy_config(variant):
+        """Create a concrete Config from a trusted finite planner variant."""
+        options = dict(variant.options)
+        constructor_options = {}
+        defaults = {
+            "num_warps": 4,
+            # A level-wise multibuffer mode replaces the legacy scalar stage
+            # count. Passing both is rejected by the backend options parser.
+            "num_stages": None if "multibuffer_mode" in options else 3,
+            "num_ctas": 1,
+            "maxnreg": None,
+            "ir_override": None,
+        }
+        for name, default in defaults.items():
+            constructor_options[name] = options.pop(name, default)
+        return Config(options, **constructor_options)
+
+    def prune_configs(self, kwargs):
+        return self._filter_runtime_policy_configs(super().prune_configs(kwargs))
+
+    def _remember_runtime_cache_entry(self, key, config):
+        """Insert a winner and evict the least-recently-used in-process entry."""
+        if key in self.cache:
+            self.cache.pop(key)
+        self.cache[key] = config
+        max_entries = getattr(self, "runtime_cache_max_entries", None)
+        if max_entries is not None:
+            while len(self.cache) > max_entries:
+                self.cache.pop(next(iter(self.cache)))
+
+    def _touch_runtime_cache_entry(self, key):
+        """Refresh an existing winner's insertion order without changing it."""
+        if key in self.cache:
+            self._remember_runtime_cache_entry(key, self.cache[key])
+
+    @staticmethod
+    def _parallel_compile_workers(task_count, numerator, denominator):
+        if task_count <= 0:
+            return 1
+        try:
+            import psutil
+
+            cpu_count = psutil.cpu_count(logical=False)
+        except ImportError:
+            cpu_count = os.cpu_count()
+        cpu_count = cpu_count or 1
+        workers = max(1, cpu_count * numerator // denominator)
+        return min(workers, task_count)
+
+    def _specialize_runtime_call_args(self, args, kwargs):
+        """Wrap selected scalar launch arguments as constexpr at the JIT boundary.
+
+        Autotune keys, policy callbacks and hooks intentionally continue to see
+        the original Python scalars.  This keeps winner-cache serialization
+        stable while making concrete runtime shapes visible to compiler passes.
+        """
+        args, kwargs = self._apply_runtime_tiling_plan(args, kwargs)
+        if not getattr(self, "specialize_runtime_args", ()):
+            return args, kwargs
+
+        specialized_args = list(args)
+        specialized_kwargs = dict(kwargs)
+        for name, index in self._specialize_runtime_arg_indices.items():
+            if index < len(specialized_args):
+                value = specialized_args[index]
+                destination = specialized_args
+                key = index
+            elif name in specialized_kwargs:
+                value = specialized_kwargs[name]
+                destination = specialized_kwargs
+                key = name
+            else:
+                raise ValueError(
+                    f"runtime-specialized argument '{name}' was not supplied to the kernel"
+                )
+            if isinstance(value, Tensor):
+                raise TypeError(
+                    f"runtime-specialized argument '{name}' must be a scalar, not a Tensor"
+                )
+            destination[key] = value if isinstance(value, tl.constexpr) else tl.constexpr(value)
+        return tuple(specialized_args), specialized_kwargs
+
+    def _apply_runtime_tiling_plan(self, args, kwargs):
+        """Bind exact plan data to ordinary runtime ABI arguments at launch."""
+        policy = getattr(self, "current_runtime_policy", None)
+        if policy is None:
+            return args, kwargs
+        if policy.tiling_plan.abi_version != 1:
+            raise RuntimeError(
+                "unsupported runtime tiling ABI version: "
+                f"{policy.tiling_plan.abi_version}"
+            )
+        if not policy.tiling_plan.launch_args:
+            return args, kwargs
+
+        launch_args = list(args)
+        launch_kwargs = dict(kwargs)
+        constexpr_names = set(getattr(self.runtime_arg_roles, "constexpr", ()))
+        specialized_names = set(getattr(self, "specialize_runtime_args", ()))
+        for name, value in policy.tiling_plan.launch_args:
+            if name not in self.arg_names:
+                raise ValueError(f"runtime tiling plan contains unknown kernel argument '{name}'")
+            if name in constexpr_names or name in specialized_names:
+                raise ValueError(
+                    f"runtime tiling plan argument '{name}' must remain an ordinary runtime scalar"
+                )
+            index = self.arg_names.index(name)
+            if index < len(launch_args):
+                launch_args[index] = value
+                launch_kwargs.pop(name, None)
+            else:
+                launch_kwargs[name] = value
+        return tuple(launch_args), launch_kwargs
+
+    @property
+    def runtime_policy_stats(self):
+        """Expose bounded-policy cache and variant counts for diagnostics."""
+        plan_stats = self._runtime_policy_cache.stats
+        return {
+            "plan_cache_entries": plan_stats["entries"],
+            "plan_cache_hits": plan_stats["hits"],
+            "plan_cache_misses": plan_stats["misses"],
+            "plan_cache_evictions": plan_stats["evictions"],
+            "winner_cache_entries": len(self.cache),
+            "compile_variants": len(self._runtime_compile_variants),
+        }
+
+    def _resolve_specialized_grid(self, args, kwargs):
+        """Resolve a callable grid after a runtime policy selected its config.
+
+        Exact runtime specialization makes both the shape arguments and the
+        selected tiling compile-time inputs. At that point a callable grid is
+        no longer dynamic: evaluating it here gives the backend the exact grid
+        and lets ``grid_num_tiles`` participate in the JIT cache identity.
+        Kernels that do not opt into runtime specialization retain the normal
+        Triton callable-grid behavior.
+        """
+        exact_specialization = bool(getattr(self, "specialize_runtime_args", ()))
+        bounded_runtime_policy = getattr(self, "current_runtime_policy", None) is not None
+        if not exact_specialization and not bounded_runtime_policy:
+            return kwargs
+
+        resolved = dict(kwargs)
+        # Exact specialization can safely expose the resolved tile count to
+        # ChunkCoalescing.  A bounded dynamic policy keeps it runtime-only by
+        # default and may expose only a finite, explicitly catalogued class;
+        # otherwise every new grid size silently becomes another binary key.
+        inject_grid_num_tiles = resolved.pop(
+            "runtime_grid_num_tiles", exact_specialization
+        )
+        if not isinstance(inject_grid_num_tiles, bool):
+            raise TypeError("runtime_grid_num_tiles must be a boolean")
+        grid_num_tile_classes = resolved.pop(
+            "runtime_grid_num_tile_classes", ()
+        )
+        if isinstance(grid_num_tile_classes, list):
+            grid_num_tile_classes = tuple(grid_num_tile_classes)
+        if not isinstance(grid_num_tile_classes, tuple) or any(
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value <= 0
+            for value in grid_num_tile_classes
+        ):
+            raise TypeError(
+                "runtime_grid_num_tile_classes must be a tuple/list of positive integers"
+            )
+        grid_num_tile_classes = tuple(sorted(set(grid_num_tile_classes)))
+        if inject_grid_num_tiles and grid_num_tile_classes:
+            raise ValueError(
+                "runtime_grid_num_tiles and runtime_grid_num_tile_classes are mutually exclusive"
+            )
+        grid = resolved.get("grid")
+        if callable(grid):
+            meta = {**dict(zip(self.arg_names, args)), **resolved}
+            grid = grid(meta)
+            if isinstance(grid, int):
+                grid = (grid, )
+            elif isinstance(grid, list):
+                grid = tuple(grid)
+            if not isinstance(grid, tuple) or not grid:
+                raise TypeError("runtime-specialized grid must resolve to a non-empty int or tuple/list")
+            resolved["grid"] = grid
+        policy = getattr(self, "current_runtime_policy", None)
+        tiling_plan = getattr(policy, "tiling_plan", None)
+        launch_grid = getattr(tiling_plan, "launch_grid", ())
+        if launch_grid:
+            resolved["grid"] = launch_grid
+        if inject_grid_num_tiles:
+            self._inject_grid_num_tiles(resolved)
+        elif grid_num_tile_classes:
+            # A bounded runtime policy may expose only explicitly catalogued
+            # tile-count classes to code generation.  This preserves the
+            # ChunkCoalescing optimization without turning every new dynamic
+            # grid extent into a distinct binary key.
+            self._inject_grid_num_tiles(resolved)
+            grid_num_tiles = resolved.get("grid_num_tiles")
+            if int(grid_num_tiles or 0) not in grid_num_tile_classes:
+                resolved.pop("grid_num_tiles", None)
+        else:
+            resolved.pop("grid_num_tiles", None)
+        return resolved
 
     @staticmethod
     def _parse_explicit_tunable_params(raw_value) -> List[str]:
@@ -2132,10 +2571,20 @@ class AutoTilingTuner(Autotuner):
             has_multibuffer_mode=has_mode or config_has_mode,
         )
 
-        # generate key
+        # Resolve the exact host plan before generating a binary/winner key. The
+        # plan cache may use concrete shapes and strides; only its finite compile
+        # fragment is allowed to identify a compiled variant.
         all_args = {**self.nargs, **kwargs}
+        runtime_policy = self._resolve_runtime_policy(all_args)
+
+        # generate key
         _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
-        key = [_args[arg_name] for arg_name in self.keys if arg_name in _args]
+        dynamic_names = set(self.runtime_arg_roles.dynamic_names) if runtime_policy is not None else set()
+        key = [
+            _args[arg_name]
+            for arg_name in self.keys
+            if arg_name in _args and arg_name not in dynamic_names
+        ]
 
         # Currently, we use the dtype with maximum byte length
         dtype = None
@@ -2148,6 +2597,14 @@ class AutoTilingTuner(Autotuner):
         key.append(("compile_mode", compile_mode))
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))
+        runtime_policy_version = getattr(self, "runtime_policy_version", None)
+        if runtime_policy_version is not None:
+            key.append(("runtime_policy_version", runtime_policy_version))
+        runtime_arg_roles = getattr(self, "runtime_arg_roles", ArgumentRoleSpec())
+        if runtime_arg_roles.fingerprint != ArgumentRoleSpec().fingerprint:
+            key.append(("runtime_arg_roles", runtime_arg_roles.fingerprint))
+        if runtime_policy is not None:
+            key.append(("runtime_policy", runtime_policy.compile_key_fragment))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2270,7 +2727,7 @@ class AutoTilingTuner(Autotuner):
                     timings = self._batch_bench(*args, configs=pruned_configs, **kwargs)
                     bench_end = time.time()
                     self.bench_time = bench_end - bench_start
-                    self.cache[key] = builtins.min(timings, key=timings.get)
+                    self._remember_runtime_cache_entry(key, builtins.min(timings, key=timings.get))
                     full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                     self.pre_hook(full_nargs, reset_only=True)
                     self.configs_timings = timings
@@ -2278,6 +2735,8 @@ class AutoTilingTuner(Autotuner):
 
                 if self.cache_results:
                     disk_cache_hit = self.check_disk_cache(key, pruned_configs, benchmark)
+                    if disk_cache_hit:
+                        self._touch_runtime_cache_entry(key)
                     if disk_cache_hit and self._user_config_diagnostics is not None:
                         for config in pruned_configs:
                             self._record_user_config(config, "skipped_cache_hit")
@@ -2290,6 +2749,7 @@ class AutoTilingTuner(Autotuner):
                 single_config_cache_pending = True
         else:
             config = self.cache[key]
+            self._touch_runtime_cache_entry(key)
             if self._user_config_diagnostics is not None:
                 for user_config, _, _ in self._user_config_diagnostics.results:
                     self._record_user_config(user_config, "skipped_cache_hit")
@@ -2299,11 +2759,20 @@ class AutoTilingTuner(Autotuner):
         if knobs.autotuning.print and did_benchmark:
             all_args = {**self.nargs, **kwargs}
             key_args = {name: arg for name, arg in all_args.items() if name in self.arg_names}
-            key_names = [name for name in self.keys if name in key_args]
+            runtime_policy = getattr(self, "current_runtime_policy", None)
+            dynamic_names = set(self.runtime_arg_roles.dynamic_names) if runtime_policy is not None else set()
+            key_names = [name for name in self.keys if name in key_args and name not in dynamic_names]
             key_names.extend(f"{name}.dtype" for name, arg in key_args.items() if hasattr(arg, "dtype"))
             key_names.append("compile_mode")
             if self.user_specified_multibuffer_mode is not None:
                 key_names.append("multibuffer_mode")
+            if getattr(self, "runtime_policy_version", None) is not None:
+                key_names.append("runtime_policy_version")
+            runtime_arg_roles = getattr(self, "runtime_arg_roles", ArgumentRoleSpec())
+            if runtime_arg_roles.fingerprint != ArgumentRoleSpec().fingerprint:
+                key_names.append("runtime_arg_roles")
+            if runtime_policy is not None:
+                key_names.append("runtime_policy")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
                                    and value[0] == name else f"{name}={value!r}" for name, value in zip(key_names, key))
             print(f"Triton autotuning for function {self.base_fn.__name__},\n"
@@ -2322,12 +2791,14 @@ class AutoTilingTuner(Autotuner):
         if config.pre_hook is not None:
             config.pre_hook({**self.nargs, **final_kwargs})
         try:
+            final_kwargs = self._resolve_specialized_grid(args, final_kwargs)
+            launch_args, launch_kwargs = self._specialize_runtime_call_args(args, final_kwargs)
             ret = self.fn.run(
-                *args,
-                **final_kwargs,
+                *launch_args,
+                **launch_kwargs,
             )
             if single_config_cache_pending:
-                self.cache[key] = config
+                self._remember_runtime_cache_entry(key, config)
                 self._record_user_config(config, "selected", "Only one config remains; executed without benchmarking.")
             return ret
         except Exception as exc:
@@ -2443,18 +2914,21 @@ class AutoTilingTuner(Autotuner):
             if current.get("block_batching_factor") == "auto":
                 return None
 
-            # These two arguments are consumed by JITFunction.run and are not
-            # passed to the generated binder.
-            current.pop("grid", None)
-            current.pop("warmup", None)
-
             # Keep this in sync with JITFunction.run before it invokes binder.
             current["debug"] = current.get("debug", jit_fn.debug) or knobs.runtime.debug
             current["instrumentation_mode"] = knobs.compilation.instrumentation_mode
 
+            current = self._resolve_specialized_grid(args, current)
+            # These two arguments are consumed by JITFunction.run and are not
+            # passed to the generated binder. Resolve the grid first because
+            # its exact tile count is a backend option for specialized calls.
+            current.pop("grid", None)
+            current.pop("warmup", None)
+            launch_args, current = self._specialize_runtime_call_args(args, current)
+
             device = triton.runtime.driver.active.get_current_device()
             _, kernel_key_cache, target, _, binder = jit_fn.device_caches[device]
-            _, specialization, options = binder(*args, **current)
+            _, specialization, options = binder(*launch_args, **current)
             jit_key = compute_cache_key(kernel_key_cache, specialization, options)
 
             env_vars = get_cache_invalidating_env_vars()
@@ -2542,9 +3016,7 @@ class AutoTilingTuner(Autotuner):
         exc_stack = ""
 
         if self.compile_parallel:
-            import psutil
-
-            max_workers = min(psutil.cpu_count(logical=False) * 3 // 4, len(kernels_call))
+            max_workers = self._parallel_compile_workers(len(kernels_call), 3, 4)
             future_kernels = []
             failed_submission = None
             try:
@@ -2703,10 +3175,17 @@ class AutoTilingTuner(Autotuner):
                 from triton.backends.ascend.reuse.context import exact_request_scope
 
                 current.update({"warmup": warmup})
+                resolve_grid = getattr(self, "_resolve_specialized_grid", None)
+                launch_kwargs = resolve_grid(args, current) if resolve_grid is not None else current
+                specialize_args = getattr(self, "_specialize_runtime_call_args", None)
+                if specialize_args is None:
+                    launch_args = args
+                else:
+                    launch_args, launch_kwargs = specialize_args(args, launch_kwargs)
                 with exact_request_scope():
                     res = self.fn.run(
-                        *args,
-                        **current,
+                        *launch_args,
+                        **launch_kwargs,
                     )
                 if isinstance(res, tuple):
                     res = res[0]
@@ -2740,14 +3219,13 @@ class AutoTilingTuner(Autotuner):
             from triton.backends.ascend.reuse.context import exact_request_scope
 
             compile_options = dict(config.all_kwargs(), **kwargs)
-            self._default_block_batching(compile_options)
+            compile_options = self._resolve_specialized_grid(args, compile_options)
+            launch_args, launch_kwargs = self._specialize_runtime_call_args(args, compile_options)
             with exact_request_scope():
-                return self.fn.warmup(*args, **compile_options)
+                return self.fn.warmup(*launch_args, **launch_kwargs)
 
         if self.compile_parallel:
-            import psutil
-
-            max_workers = min(psutil.cpu_count(logical=False) // 2, len(pruned_configs))
+            max_workers = self._parallel_compile_workers(len(pruned_configs), 1, 2)
             with (
                     ThreadPoolExecutor(max_workers=max_workers) as executor,
                     triton.AsyncCompileMode(executor),
@@ -2993,7 +3471,9 @@ class AutoTilingTuner(Autotuner):
 
 def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_value=None, pre_hook=None, post_hook=None,
              warmup=None, rep=None, use_cuda_graph=False, do_bench=None, cache_results=False, *, auto_prof_dir=None,
-             hints=None):
+             hints=None, specialize_runtime_args=None, runtime_config_selector=None, runtime_policy_version=None,
+             runtime_cache_max_entries=None, runtime_arg_roles=None, runtime_policy_selector=None,
+             runtime_variant_limit=None):
     """
     Decorator for auto-tuning a :code:`triton.jit`'d function.
 
@@ -3058,13 +3538,62 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
         If this parameter is None or the best config is retrieved from cache, the profiling process will be ignored.
     :type auto_prof_dir: str
     :param hints: a dict of autotune hint auguments passed to AutoTilingTuner.
+    :param specialize_runtime_args: scalar kernel arguments to keep as ordinary
+        Python values for autotune policy/cache lookup, then convert to
+        :code:`tl.constexpr` immediately before JIT compilation and launch.
+        This is intended for exact runtime-shape specialization such as
+        ``("M", "N", "K")``.
+    :type specialize_runtime_args: list[str] or tuple[str]
+    :param runtime_config_selector: callback invoked on an autotune cache miss
+        with concrete runtime arguments, using the same signature as
+        ``early_config_prune``. It selects the shape-specific candidate set;
+        one returned config is a rule hit, while multiple configs are measured
+        and the winner is cached under ``key``.
+    :type runtime_config_selector: callable
+    :param runtime_policy_version: user-controlled policy schema version added to
+        the winner/disk-cache key. Change it whenever shape-to-policy rules or
+        candidate semantics change.
+    :type runtime_policy_version: str or int
+    :param runtime_cache_max_entries: optional positive bound for the in-process
+        winner cache. Entries are evicted in least-recently-used order; the disk
+        tuning cache and JIT binary cache remain available after eviction.
+    :type runtime_cache_max_entries: int
+    :param runtime_arg_roles: optional mapping from ``tensor``, ``shape``,
+        ``stride``, ``scalar`` and ``constexpr`` roles to kernel argument names.
+        Roles describe policy inputs without making exact shape/stride values
+        part of the compiled binary identity.
+    :type runtime_arg_roles: dict[str, tuple[str, ...]] or ArgumentRoleSpec
+    :param runtime_policy_selector: callback invoked with concrete runtime
+        arguments. It returns a :class:`RuntimePolicyResult`; exact
+        ``tiling_plan`` data is cached only on the host, while the finite
+        ``variant`` and structured compile hints form the winner/binary key.
+        Shape and stride roles are removed from the exact autotune key in this
+        mode, so one variant can serve multiple dynamic shapes.
+    :type runtime_policy_selector: callable
+    :param runtime_variant_limit: hard upper bound for distinct compile fragments
+        emitted by ``runtime_policy_selector``. The default is 64; exceeding it
+        fails closed instead of silently creating one binary per shape.
+    :type runtime_variant_limit: int
+
+    A runtime-specialized :class:`triton.Config` may set
+    ``runtime_grid_num_tiles=False`` to resolve its callable grid without adding
+    the backend ``grid_num_tiles`` hint. The runtime-only key is consumed before
+    JIT binding, so it can be selected per shape without changing the kernel
+    signature.
     """
 
     def decorator(fn):
         return AutoTilingTuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value, pre_hook=pre_hook,
                                post_hook=post_hook, prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
                                use_cuda_graph=use_cuda_graph, do_bench=do_bench, cache_results=cache_results,
-                               auto_profile_dir=auto_prof_dir, hints=hints)
+                               auto_profile_dir=auto_prof_dir, hints=hints,
+                               specialize_runtime_args=specialize_runtime_args,
+                               runtime_config_selector=runtime_config_selector,
+                               runtime_policy_version=runtime_policy_version,
+                               runtime_cache_max_entries=runtime_cache_max_entries,
+                               runtime_arg_roles=runtime_arg_roles,
+                               runtime_policy_selector=runtime_policy_selector,
+                               runtime_variant_limit=runtime_variant_limit)
 
     return decorator
 

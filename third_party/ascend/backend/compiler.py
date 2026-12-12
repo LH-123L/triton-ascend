@@ -628,6 +628,45 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             except Exception:
                 pass  # graceful fallback: pass runs without hint
 
+        if opt.runtime_contiguous_mfast:
+            _builder = ascend.ir.ascendnpu_ir_builder(mod.context, opt.target_arch)
+            mod.set_attr(
+                "triton_ascend.contiguous_mfast_pid",
+                _builder.parse_attr("unit"),
+            )
+
+        if opt.runtime_tail_schedule:
+            if (not isinstance(opt.runtime_tail_main_arg_index, int)
+                    or isinstance(opt.runtime_tail_main_arg_index, bool)
+                    or opt.runtime_tail_main_arg_index < 0):
+                raise ValueError(
+                    "runtime_tail_schedule requires a non-negative "
+                    "runtime_tail_main_arg_index"
+                )
+            _builder = ascend.ir.ascendnpu_ir_builder(mod.context, opt.target_arch)
+            mod.set_attr(
+                "triton_ascend.runtime_tail_main_arg_index",
+                _builder.parse_attr(f"{opt.runtime_tail_main_arg_index} : i32"),
+            )
+            if (not isinstance(opt.runtime_tail_main_per_core_arg_index, int)
+                    or isinstance(opt.runtime_tail_main_per_core_arg_index, bool)
+                    or opt.runtime_tail_main_per_core_arg_index < 0):
+                raise ValueError(
+                    "runtime_tail_schedule requires a non-negative "
+                    "runtime_tail_main_per_core_arg_index"
+                )
+            mod.set_attr(
+                "triton_ascend.runtime_tail_main_per_core_arg_index",
+                _builder.parse_attr(
+                    f"{opt.runtime_tail_main_per_core_arg_index} : i32"
+                ),
+            )
+            if opt.runtime_tail_single_wave:
+                mod.set_attr(
+                    "triton_ascend.runtime_tail_single_wave",
+                    _builder.parse_attr("unit"),
+                )
+
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         if distributed is not None:
@@ -1697,6 +1736,25 @@ class NPUOptions:
     # unmasked kernels whose grid dims are compile-time known.
     grid_num_tiles: int = None
 
+    # Runtime MM scheduling contract. The finite compile variant enables the
+    # contract and identifies the ordinary scalar argument carrying the exact
+    # number of complete main-wave programs. Its value stays in runtime
+    # TilingData and therefore does not fragment the binary cache.
+    # Dynamic-shape equivalent of the TritonToLinalg M-fast decision.  The
+    # kernel variant already contains the M-fast PID expression; this option
+    # carries only the TA-to-NPUIR contiguous physical-core scheduling contract.
+    runtime_contiguous_mfast: bool = False
+    runtime_tail_schedule: bool = False
+    runtime_tail_main_arg_index: int = -1
+    runtime_tail_main_per_core_arg_index: int = -1
+    runtime_tail_single_wave: bool = False
+
+    # Finite bounds for ordinary runtime shape/stride scalars.  The frontend
+    # turns these into tt.assume operations; exact runtime values remain ABI
+    # data and never enter the binary key.
+    runtime_shape_bounds: Optional[Tuple[Tuple[str, int], ...]] = None
+    runtime_shape_lower_bounds: Optional[Tuple[Tuple[str, int], ...]] = None
+
     # Deprecated names remain visible to callers that use parse_options({})
     # to distinguish compile options from kernel arguments. Their public
     # values are ignored (or routed to canonical options) before construction.
@@ -1781,6 +1839,73 @@ class NPUOptions:
         # compiler decisions continue to use the injected target architecture.
         self.__dict__["arch"] = arch
         object.__setattr__(self, "multibuffer_mode", _multibuffer_mode_to_tuple(self.multibuffer_mode))
+        runtime_shape_bounds = self.runtime_shape_bounds
+        if isinstance(runtime_shape_bounds, dict):
+            runtime_shape_bounds = tuple(runtime_shape_bounds.items())
+        if runtime_shape_bounds is not None:
+            if not isinstance(runtime_shape_bounds, (tuple, list)):
+                raise TypeError(
+                    "runtime_shape_bounds must be a mapping or tuple/list of pairs"
+                )
+            normalized_bounds = []
+            for item in runtime_shape_bounds:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise TypeError(
+                        "runtime_shape_bounds entries must be (argument, bound) pairs"
+                    )
+                name, bound = item
+                if not isinstance(name, str) or not name.isidentifier():
+                    raise ValueError(
+                        "runtime_shape_bounds argument names must be identifiers"
+                    )
+                if not isinstance(bound, int) or isinstance(bound, bool) or bound <= 0:
+                    raise ValueError(
+                        "runtime_shape_bounds values must be positive integers"
+                    )
+                normalized_bounds.append((name, bound))
+            if len({name for name, _ in normalized_bounds}) != len(normalized_bounds):
+                raise ValueError("runtime_shape_bounds argument names must be unique")
+            object.__setattr__(
+                self,
+                "runtime_shape_bounds",
+                tuple(sorted(normalized_bounds)),
+            )
+        runtime_shape_lower_bounds = self.runtime_shape_lower_bounds
+        if isinstance(runtime_shape_lower_bounds, dict):
+            runtime_shape_lower_bounds = tuple(runtime_shape_lower_bounds.items())
+        if runtime_shape_lower_bounds is not None:
+            if not isinstance(runtime_shape_lower_bounds, (tuple, list)):
+                raise TypeError(
+                    "runtime_shape_lower_bounds must be a mapping or tuple/list of pairs"
+                )
+            normalized_lower_bounds = []
+            for item in runtime_shape_lower_bounds:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise TypeError(
+                        "runtime_shape_lower_bounds entries must be "
+                        "(argument, bound) pairs"
+                    )
+                name, bound = item
+                if not isinstance(name, str) or not name.isidentifier():
+                    raise ValueError(
+                        "runtime_shape_lower_bounds argument names must be identifiers"
+                    )
+                if not isinstance(bound, int) or isinstance(bound, bool) or bound < 0:
+                    raise ValueError(
+                        "runtime_shape_lower_bounds values must be non-negative integers"
+                    )
+                normalized_lower_bounds.append((name, bound))
+            if len({name for name, _ in normalized_lower_bounds}) != len(
+                normalized_lower_bounds
+            ):
+                raise ValueError(
+                    "runtime_shape_lower_bounds argument names must be unique"
+                )
+            object.__setattr__(
+                self,
+                "runtime_shape_lower_bounds",
+                tuple(sorted(normalized_lower_bounds)),
+            )
         if self.multibuffer_mode is not None and self.num_stages is not None:
             raise ValueError("num_stages and multibuffer_mode cannot be specified together")
         if self.multibuffer_mode is None and self.num_stages is None:
@@ -2082,7 +2207,28 @@ class AscendBackend(BaseBackend):
     def get_codegen_implementation(self, options):
         # Note: a dict of functions is required to generate vendor-specific code piecies
         #       e.g. convert custom types like fp8e4b15
-        codegen_fns = {"min_dot_size": min_dot_size(self.target)}
+        def inject_runtime_assumptions(semantic, local_values):
+            for name, upper_bound in options.runtime_shape_bounds or ():
+                if name not in local_values:
+                    raise ValueError(
+                        f"runtime_shape_bounds contains unknown kernel argument '{name}'"
+                    )
+                value = local_values[name]
+                semantic.assume(semantic.greater_than(value, 0))
+                semantic.assume(semantic.less_equal(value, upper_bound))
+            for name, lower_bound in options.runtime_shape_lower_bounds or ():
+                if name not in local_values:
+                    raise ValueError(
+                        "runtime_shape_lower_bounds contains unknown kernel "
+                        f"argument '{name}'"
+                    )
+                value = local_values[name]
+                semantic.assume(semantic.greater_than(value, lower_bound))
+
+        codegen_fns = {
+            "min_dot_size": min_dot_size(self.target),
+            "inject_runtime_assumptions": inject_runtime_assumptions,
+        }
         return codegen_fns
 
     def load_dialects(self, ctx):

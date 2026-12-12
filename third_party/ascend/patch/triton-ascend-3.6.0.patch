@@ -605,6 +605,18 @@ index c572f81e3..4b4332368 100644
  
      def _find_carries(self, node, liveins, ignore: set[str] = set()):
          # create loop body block
+@@ -608,6 +640,11 @@ class CodeGenerator(ast.NodeVisitor):
+             self.set_value(arg_name, arg_value)
+         insert_pt = self.builder.get_insertion_block()
+         self.builder.set_insertion_point_to_start(entry)
++        inject_runtime_assumptions = self.builder.codegen_fns.get(
++            "inject_runtime_assumptions"
++        )
++        if self.is_kernel and inject_runtime_assumptions is not None:
++            inject_runtime_assumptions(self.semantic, self.lscope)
+         # visit function body
+         self.visit_compound_statement(node.body)
+
 @@ -980,6 +1012,26 @@ class CodeGenerator(ast.NodeVisitor):
                  return self.visit(node.orelse)
  

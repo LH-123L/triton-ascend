@@ -20,7 +20,11 @@
 
 from triton import knobs
 
-from .autotuner import get_max_configs, max_autotune
+from .autotuner import DEFAULT_RUNTIME_POLICY_REGISTRY, get_max_configs, max_autotune
+from .matmul_policy import (DEFAULT_A5_MATMUL_TEMPLATES, MatmulPolicyPlanner, MatmulProblem,
+                            MatmulTemplate)
+from .runtime_policy import (ArgumentRoleSpec, BoundedRuntimePolicyCache, CompileVariant, RuntimePolicyBinding,
+                             RuntimePolicyRegistry, RuntimePolicyResult, RuntimeTilingPlan, StructuredCompileHints)
 
 
 def _patch_autotune():
