@@ -21,8 +21,19 @@
 from triton import knobs
 
 from .autotuner import DEFAULT_RUNTIME_POLICY_REGISTRY, get_max_configs, max_autotune
+from .facts import RuntimeFacts, TensorFacts
 from .matmul_policy import (DEFAULT_A5_MATMUL_TEMPLATES, MatmulPolicyPlanner, MatmulProblem,
                             MatmulTemplate)
+from .cv_pipeline_policy import CvPipelinePolicyPlanner
+from .pointwise_policy import (DEFAULT_A5_POINTWISE_TEMPLATES, PointwisePolicyPlanner,
+                               PointwiseProblem, PointwiseTemplate)
+from .reduce_policy import (DEFAULT_A5_REDUCE_TEMPLATES, ReducePolicyPlanner,
+                            ReduceProblem, ReduceTemplate)
+from .layout_policy import (DEFAULT_A5_LAYOUT_TEMPLATES, LayoutPolicyPlanner,
+                            LayoutProblem, LayoutTemplate)
+from .generic_policy import (_GENERIC_POLICY_SCHEMA_VERSION,
+                             _GENERIC_POLICY_VERSION,
+                             try_create_automatic_generic_policy)
 from .runtime_policy import (ArgumentRoleSpec, BoundedRuntimePolicyCache, CompileVariant, RuntimePolicyBinding,
                              RuntimePolicyRegistry, RuntimePolicyResult, RuntimeTilingPlan, StructuredCompileHints)
 

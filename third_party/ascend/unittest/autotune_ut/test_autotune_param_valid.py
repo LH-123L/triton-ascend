@@ -72,6 +72,7 @@ def _load_autotuner_methods(*method_names):
         "_multibuffer_mode_to_tuple": ascend_autotuner._multibuffer_mode_to_tuple,
         "_normalize_config_hints": ascend_autotuner._normalize_config_hints,
         "knobs": triton.knobs,
+        "ArgumentRoleSpec": ascend_autotuner.ArgumentRoleSpec,
     }
     exec(compile(extracted_module, str(AUTOTUNER_PATH), "exec"), namespace)
     return namespace
@@ -548,6 +549,7 @@ def test_generate_key_and_configs_uses_axis_arg_names_for_kv_dict():
         "_is_direct_runtime_length_arg_name",
         "_promote_axis_arg_name_to_reduction",
         "_init_axis_params",
+        "_resolve_runtime_policy",
         "generate_key_and_configs",
     )
     captured = {}
@@ -565,6 +567,7 @@ def test_generate_key_and_configs_uses_axis_arg_names_for_kv_dict():
         arg_names=["x_ptr", "n_elements"],
         fn=SimpleNamespace(),
         _get_constexpr_candidates=lambda: [],
+        runtime_policy_selector=None,
         cache={},
         auto_gen_config=True,
         parser_mode="vector",
@@ -606,6 +609,9 @@ def test_generate_key_and_configs_uses_axis_arg_names_for_kv_dict():
         {"x": "n_elements"},
     )
 
+    tuner._resolve_runtime_policy = _normalize_loaded_method(
+        namespace["_resolve_runtime_policy"]).__get__(tuner, SimpleNamespace)
+
     key = _normalize_loaded_method(namespace["generate_key_and_configs"])(
         tuner,
         FakeArg(),
@@ -634,6 +640,7 @@ def test_generate_key_and_configs_preserves_promoted_reduction_axis_identity():
         "_is_direct_runtime_length_arg_name",
         "_promote_axis_arg_name_to_reduction",
         "_init_axis_params",
+        "_resolve_runtime_policy",
         "generate_key_and_configs",
     )
     captured = {}
@@ -648,6 +655,7 @@ def test_generate_key_and_configs_preserves_promoted_reduction_axis_identity():
         arg_names=["x_ptr", "n_elements"],
         fn=SimpleNamespace(),
         _get_constexpr_candidates=lambda: [],
+        runtime_policy_selector=None,
         cache={},
         auto_gen_config=True,
         parser_mode="vector",
@@ -687,6 +695,9 @@ def test_generate_key_and_configs_preserves_promoted_reduction_axis_identity():
     )
     tuner._promote_axis_arg_name_to_reduction("x")
 
+    tuner._resolve_runtime_policy = _normalize_loaded_method(
+        namespace["_resolve_runtime_policy"]).__get__(tuner, SimpleNamespace)
+
     _normalize_loaded_method(namespace["generate_key_and_configs"])(
         tuner,
         FakeArg(),
@@ -709,6 +720,7 @@ def test_refresh_vector_axes_keeps_base_axis_arg_names_without_reduction_aliases
         "_promote_axis_arg_name_to_reduction",
         "_refresh_vector_axes",
         "_init_axis_params",
+        "_resolve_runtime_policy",
         "generate_key_and_configs",
     )
     captured = {}
@@ -723,6 +735,7 @@ def test_refresh_vector_axes_keeps_base_axis_arg_names_without_reduction_aliases
         arg_names=["x_ptr", "n_elements"],
         fn=SimpleNamespace(),
         _get_constexpr_candidates=lambda: [],
+        runtime_policy_selector=None,
         cache={},
         auto_gen_config=True,
         parser_mode="vector",
@@ -765,6 +778,9 @@ def test_refresh_vector_axes_keeps_base_axis_arg_names_without_reduction_aliases
 
     tuner.reduction_axes = []
     tuner._refresh_vector_axes()
+
+    tuner._resolve_runtime_policy = _normalize_loaded_method(
+        namespace["_resolve_runtime_policy"]).__get__(tuner, SimpleNamespace)
 
     _normalize_loaded_method(namespace["generate_key_and_configs"])(
         tuner,

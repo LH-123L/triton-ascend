@@ -24,6 +24,18 @@ import ast
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
+from .facts import (
+    RuntimeFacts,
+    TensorFacts,
+    axis_bucket,
+    axis_upper_bound,
+    class_representatives,
+    divisibility_bits,
+    extent_scale_class,
+    matrix_pair_layout,
+    normalize_dtype,
+    runtime_int,
+)
 from .runtime_policy import (
     ArgumentRoleSpec,
     CompileVariant,
@@ -31,6 +43,15 @@ from .runtime_policy import (
     RuntimePolicyResult,
     RuntimeTilingPlan,
     StructuredCompileHints,
+)
+from .kernel_ast import (
+    assignment_map as _assignment_map,
+    call_argument as _call_argument,
+    dot_operand_pointer as _dot_operand_pointer,
+    expression_depends_on as _expression_depends_on,
+    is_tl_call as _is_tl_call,
+    pointer_bases as _pointer_bases,
+    single_function_ast as _single_function_ast,
 )
 
 
@@ -173,264 +194,6 @@ def _finite_grid_hint(value: int) -> int:
     return value if value in _STATIC_GRID_EXTENT_CLASSES else 0
 
 
-def _normalize_dtype(dtype: Any) -> str:
-    value = str(dtype).lower()
-    for prefix in ("torch.", "tl."):
-        if value.startswith(prefix):
-            value = value[len(prefix):]
-    aliases = {"half": "float16", "fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}
-    return aliases.get(value, value)
-
-
-def _axis_bucket(value: int) -> str:
-    if value == 1:
-        return "1"
-    for upper in (128, 256, 512, 1024, 2048, 4096, 8192):
-        if value <= upper:
-            return f"le{upper}"
-    return "gt8192"
-
-
-def _axis_upper_bound(value: int) -> int | None:
-    for upper in (128, 256, 512, 1024, 2048, 4096, 8192):
-        if value <= upper:
-            return upper
-    return None
-
-
-def _axis_class_bounds(axis_class: str) -> tuple[int, int]:
-    if axis_class == "1":
-        return 1, 1
-    if axis_class == "gt8192":
-        return 8193, 16384
-    if not axis_class.startswith("le"):
-        raise ValueError(f"unknown matmul axis class: {axis_class}")
-    upper = int(axis_class[2:])
-    previous = {
-        128: 1,
-        256: 128,
-        512: 256,
-        1024: 512,
-        2048: 1024,
-        4096: 2048,
-        8192: 4096,
-    }[upper]
-    return previous + 1, upper
-
-
-def _class_representatives(
-    axis_class: str,
-    aligned: bool,
-    exact_value: int,
-    *,
-    prefer_low: bool = False,
-) -> tuple[int, ...]:
-    lower, upper = _axis_class_bounds(axis_class)
-
-    def conform(value: int) -> int | None:
-        value = max(lower, min(upper, value))
-        if aligned:
-            value -= value % 16
-            if value < lower:
-                value += 16
-        elif value % 16 == 0:
-            value = value - 1 if value - 1 >= lower else value + 1
-        return value if lower <= value <= upper else None
-
-    middle = lower + (upper - lower) // 2
-    ordered = (lower, middle, upper) if prefer_low else (upper, middle, lower)
-    values = []
-    for raw in (*ordered, exact_value):
-        value = conform(raw)
-        if value is not None and value not in values:
-            values.append(value)
-    return tuple(values)
-
-
-def _is_tl_call(node: ast.AST, name: str) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "tl"
-        and node.func.attr == name
-    )
-
-
-def _single_function_ast(parsed_ast: ast.AST) -> Optional[ast.AST]:
-    if isinstance(parsed_ast, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return parsed_ast
-    if not isinstance(parsed_ast, ast.Module):
-        return None
-    functions = [
-        node for node in parsed_ast.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    return functions[0] if len(functions) == 1 else None
-
-
-def _assignment_map(func_ast: ast.AST) -> dict[str, Optional[ast.AST]]:
-    assignments = {}
-    for node in ast.walk(func_ast):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target = node.targets[0]
-            if isinstance(target, ast.Name):
-                assignments[target.id] = (
-                    node.value if target.id not in assignments else None
-                )
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.value is not None:
-                assignments[node.target.id] = (
-                    node.value if node.target.id not in assignments else None
-                )
-    return assignments
-
-
-def _call_argument(call: ast.Call, position: int, keyword: str) -> Optional[ast.AST]:
-    if len(call.args) > position:
-        return call.args[position]
-    for item in call.keywords:
-        if item.arg == keyword:
-            return item.value
-    return None
-
-
-def _pointer_bases(
-    expr: ast.AST,
-    assignments: Mapping[str, Optional[ast.AST]],
-    runtime_names: frozenset[str],
-    active: frozenset[str] = frozenset(),
-) -> frozenset[str]:
-    """Find the kernel pointer used as the additive base of a load address.
-
-    Offset/stride expressions are intentionally not searched through multiply,
-    divide or subscript nodes. If an address has more than one possible runtime
-    base, automatic MM policy detection rejects the kernel.
-    """
-    if isinstance(expr, ast.Name):
-        if expr.id in active:
-            return frozenset()
-        if expr.id in assignments:
-            assigned = assignments[expr.id]
-            if assigned is None:
-                return frozenset()
-            return _pointer_bases(
-                assigned,
-                assignments,
-                runtime_names,
-                active | {expr.id},
-            )
-        return frozenset((expr.id,)) if expr.id in runtime_names else frozenset()
-
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return _pointer_bases(expr.left, assignments, runtime_names, active) | _pointer_bases(
-            expr.right, assignments, runtime_names, active
-        )
-
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Sub):
-        right_bases = _pointer_bases(expr.right, assignments, runtime_names, active)
-        if right_bases:
-            return frozenset()
-        return _pointer_bases(expr.left, assignments, runtime_names, active)
-
-    if _is_tl_call(expr, "make_block_ptr"):
-        base = _call_argument(expr, 0, "base")
-        if base is not None:
-            return _pointer_bases(base, assignments, runtime_names, active)
-
-    return frozenset()
-
-
-def _dot_operand_pointer(
-    expr: ast.AST,
-    assignments: Mapping[str, Optional[ast.AST]],
-    runtime_names: frozenset[str],
-    active: frozenset[str] = frozenset(),
-) -> Optional[str]:
-    if isinstance(expr, ast.Name):
-        if expr.id in active:
-            return None
-        if expr.id not in assignments:
-            return None
-        assigned = assignments[expr.id]
-        if assigned is None:
-            return None
-        return _dot_operand_pointer(
-            assigned,
-            assignments,
-            runtime_names,
-            active | {expr.id},
-        )
-
-    if _is_tl_call(expr, "load"):
-        pointer = _call_argument(expr, 0, "pointer")
-        if pointer is None:
-            return None
-        bases = _pointer_bases(pointer, assignments, runtime_names, active)
-        return next(iter(bases)) if len(bases) == 1 else None
-
-    if isinstance(expr, ast.Call):
-        is_method_to = (
-            isinstance(expr.func, ast.Attribute)
-            and expr.func.attr == "to"
-            and not (
-                isinstance(expr.func.value, ast.Name)
-                and expr.func.value.id == "tl"
-            )
-        )
-        if is_method_to:
-            return _dot_operand_pointer(
-                expr.func.value,
-                assignments,
-                runtime_names,
-                active,
-            )
-        if _is_tl_call(expr, "trans") or _is_tl_call(expr, "transpose"):
-            wrapped = _call_argument(expr, 0, "input")
-            if wrapped is not None:
-                return _dot_operand_pointer(
-                    wrapped,
-                    assignments,
-                    runtime_names,
-                    active,
-                )
-
-    return None
-
-
-def _expression_depends_on(
-    expr: ast.AST,
-    target: ast.AST,
-    assignments: Mapping[str, Optional[ast.AST]],
-    active: frozenset[str] = frozenset(),
-    dependent_names: frozenset[str] = frozenset(),
-) -> bool:
-    if expr is target:
-        return True
-    if isinstance(expr, ast.Name) and expr.id in dependent_names:
-        return True
-    if isinstance(expr, ast.Name) and expr.id not in active:
-        assigned = assignments.get(expr.id)
-        if assigned is not None and _expression_depends_on(
-            assigned,
-            target,
-            assignments,
-            active | {expr.id},
-            dependent_names,
-        ):
-            return True
-    return any(
-        _expression_depends_on(
-            child,
-            target,
-            assignments,
-            active,
-            dependent_names,
-        )
-        for child in ast.iter_child_nodes(expr)
-    )
-
-
 def _dot_dependent_names(
     func_ast: ast.AST,
     dot_call: ast.AST,
@@ -523,26 +286,6 @@ def _dot_output_pointer(
     return next(iter(bases)) if len(bases) == 1 else None
 
 
-def _runtime_int(value: Any) -> int:
-    constexpr_value = getattr(value, "value", None)
-    if type(value).__name__ == "constexpr" and constexpr_value is not None:
-        value = constexpr_value
-    return int(value)
-
-
-def _runtime_matrix_strides(value: Any) -> tuple[int, int]:
-    stride = getattr(value, "stride", None)
-    if callable(stride):
-        stride = stride()
-    if stride is None:
-        return ()
-    try:
-        values = tuple(int(item) for item in stride)
-    except TypeError:
-        return ()
-    return values if len(values) == 2 else ()
-
-
 def try_create_automatic_matmul_policy(
     parsed_ast: ast.AST,
     arg_names: Sequence[str],
@@ -616,24 +359,26 @@ def try_create_automatic_matmul_policy(
 
     def select_runtime_policy(nargs, **kwargs):
         all_args = {**nargs, **kwargs}
-        lhs = all_args[lhs_pointer]
-        rhs = all_args[rhs_pointer]
-        lhs_dtype = getattr(lhs, "dtype", None)
-        rhs_dtype = getattr(rhs, "dtype", None)
+        facts = RuntimeFacts(
+            tensors=(
+                TensorFacts.from_arg(all_args[lhs_pointer]),
+                TensorFacts.from_arg(all_args[rhs_pointer]),
+            ),
+            scalars={
+                m_name: runtime_int(all_args[m_name]),
+                n_name: runtime_int(all_args[n_name]),
+                k_name: runtime_int(all_args[k_name]),
+            },
+        )
+        lhs_dtype = facts.tensors[0].dtype
+        rhs_dtype = facts.tensors[1].dtype
         if lhs_dtype is None or rhs_dtype is None:
             raise TypeError(
                 "automatic MM policy expected both input tensor arguments to have a dtype"
             )
-        if _normalize_dtype(lhs_dtype) != _normalize_dtype(rhs_dtype):
+        if facts.tensors[0].normalized_dtype != facts.tensors[1].normalized_dtype:
             raise TypeError("automatic MM policy requires matching input tensor dtypes")
-        problem = MatmulProblem.create(
-            _runtime_int(all_args[m_name]),
-            _runtime_int(all_args[n_name]),
-            _runtime_int(all_args[k_name]),
-            lhs_dtype,
-            a_strides=_runtime_matrix_strides(lhs),
-            b_strides=_runtime_matrix_strides(rhs),
-        )
+        problem = MatmulProblem.from_runtime_facts(facts, m_name, n_name, k_name)
         plan = resolved_planner.plan(problem)
         # Grid hints are optional kernel controls.  They are emitted only for
         # kernels which explicitly declare both constexpr parameters, and are
@@ -705,14 +450,33 @@ class MatmulProblem:
 
         return cls(
             *dimensions,
-            _normalize_dtype(dtype),
+            normalize_dtype(dtype),
             normalize_strides("a_strides", a_strides),
             normalize_strides("b_strides", b_strides),
         )
 
+    @classmethod
+    def from_runtime_facts(
+        cls,
+        facts: RuntimeFacts,
+        m_name: str,
+        n_name: str,
+        k_name: str,
+    ) -> "MatmulProblem":
+        """Build the MM problem from the family-agnostic launch facts."""
+        lhs, rhs = facts.tensors[0], facts.tensors[1]
+        return cls.create(
+            facts.scalar(m_name),
+            facts.scalar(n_name),
+            facts.scalar(k_name),
+            lhs.dtype,
+            a_strides=lhs.matrix_strides(),
+            b_strides=rhs.matrix_strides(),
+        )
+
     @property
     def alignment_class(self) -> str:
-        bits = tuple(value % 16 == 0 for value in (self.m, self.n, self.k))
+        bits = divisibility_bits((self.m, self.n, self.k))
         if all(bits):
             return "mnk16"
         return "tail-{}{}{}".format(*(int(value) for value in bits))
@@ -731,48 +495,27 @@ class MatmulProblem:
 
     @property
     def scale_class(self) -> str:
-        extent = max(self.m, self.n)
-        if extent <= 512:
-            return "small"
-        if extent <= 2048:
-            return "medium"
-        if extent <= 8192:
-            return "large"
-        return "xlarge"
+        return extent_scale_class(max(self.m, self.n))
 
     @property
     def m_class(self) -> str:
-        return _axis_bucket(self.m)
+        return axis_bucket(self.m)
 
     @property
     def n_class(self) -> str:
-        return _axis_bucket(self.n)
+        return axis_bucket(self.n)
 
     @property
     def k_class(self) -> str:
-        return _axis_bucket(self.k)
+        return axis_bucket(self.k)
 
     @property
     def reduction_class(self) -> str:
-        if self.k <= 512:
-            return "k-small"
-        if self.k <= 2048:
-            return "k-medium"
-        if self.k <= 8192:
-            return "k-large"
-        return "k-xlarge"
+        return f"k-{extent_scale_class(self.k)}"
 
     @property
     def layout_class(self) -> str:
-        if not self.a_strides and not self.b_strides:
-            return "row-major-nt"
-        a_inner = bool(self.a_strides) and self.a_strides[1] == 1
-        b_inner = bool(self.b_strides) and self.b_strides[1] == 1
-        if a_inner and b_inner:
-            return "row-major-nt"
-        if a_inner or b_inner:
-            return "one-inner-contiguous"
-        return "general-strided"
+        return matrix_pair_layout(self.a_strides, self.b_strides)
 
     @property
     def bucket(self) -> tuple:
@@ -801,19 +544,19 @@ class MatmulProblem:
         else:
             aligned = tuple(bit == "1" for bit in self.alignment_class[-3:])
 
-        m_values = _class_representatives(
+        m_values = class_representatives(
             self.m_class,
             aligned[0],
             self.m,
             prefer_low=self.aspect_class == "m-short",
         )
-        n_values = _class_representatives(
+        n_values = class_representatives(
             self.n_class,
             aligned[1],
             self.n,
             prefer_low=self.aspect_class == "n-short",
         )
-        k_values = _class_representatives(
+        k_values = class_representatives(
             self.k_class,
             aligned[2],
             self.k,
@@ -895,7 +638,7 @@ class MatmulTemplate:
             raise ValueError("matmul template dimensions/stages/groups/warps must be positive integers")
         if algorithm not in ("basic", "vector-m1", "vector-n1"):
             raise ValueError(f"unknown matmul algorithm: {algorithm}")
-        normalized_dtypes = tuple(_normalize_dtype(dtype) for dtype in dtypes)
+        normalized_dtypes = tuple(normalize_dtype(dtype) for dtype in dtypes)
         normalized_scale_classes = tuple(str(value) for value in scale_classes)
         valid_scale_classes = {"small", "medium", "large", "xlarge"}
         if not normalized_scale_classes or not set(normalized_scale_classes) <= valid_scale_classes:
@@ -1076,7 +819,7 @@ class MatmulTemplate:
         shape_bounds = tuple(
             (name, bound)
             for name, value in (("M", problem.m), ("N", problem.n), ("K", problem.k))
-            if (bound := _axis_upper_bound(value)) is not None
+            if (bound := axis_upper_bound(value)) is not None
         )
         # Fully aligned MM already follows the compiler's preferred path and
         # regresses when range assumptions perturb that lowering.  Tail-heavy
@@ -1136,6 +879,14 @@ class MatmulPolicyPlanner:
         self.l0c_capacity_bytes = l0c_capacity_bytes
         self.static_k_loop_classes = loop_classes
         self.schema_version = schema_version
+
+    #: Identity labels of the family served by this planner instance.  The
+    #: CV pipeline family reuses the MM tiling search unchanged (a fused
+    #: epilogue does not change the cube tiling problem) and only relabels
+    #: these; overriding them never changes scores or candidates.
+    family_pattern: str = "cc-mm"
+    family_variant: tuple = ("mm-policy-family", "cc-mm")
+    template_prefix: str = "mm-template"
 
     def _score(self, problem: MatmulProblem, template: MatmulTemplate) -> tuple:
         grid_m = _ceil_div(problem.m, template.block_m)
@@ -1268,7 +1019,7 @@ class MatmulPolicyPlanner:
             multiple_profiles = len(profiles) > 1
             for profile_index, profile in enumerate(profiles):
                 template_id = (
-                    "mm-template",
+                    self.template_prefix,
                     template.name,
                     template.algorithm,
                     template.k_tiles(problem)
@@ -1296,7 +1047,7 @@ class MatmulPolicyPlanner:
         # again would turn a finite template cache into one binary per feature
         # bucket without changing the compiled program.
         facts = {
-            "compute_pattern": "cc-mm",
+            "compute_pattern": self.family_pattern,
             "layout_class": problem.layout_class,
         }
         actions = {
@@ -1308,7 +1059,7 @@ class MatmulPolicyPlanner:
             "layout_class": problem.layout_class,
         }
         return RuntimePolicyResult(
-            CompileVariant.create(("mm-policy-family", "cc-mm")),
+            CompileVariant.create(self.family_variant),
             StructuredCompileHints.create(self.schema_version, facts, actions, guards),
             RuntimeTilingPlan.create({
                 "M": problem.m,

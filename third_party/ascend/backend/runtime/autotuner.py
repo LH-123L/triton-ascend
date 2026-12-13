@@ -68,6 +68,11 @@ from .runtime_policy import (
     RuntimePolicyResult,
 )
 from .matmul_policy import try_create_automatic_matmul_policy
+from .pointwise_policy import try_create_automatic_pointwise_policy
+from .cv_pipeline_policy import try_create_automatic_cv_pipeline_policy
+from .reduce_policy import try_create_automatic_reduce_policy
+from .layout_policy import try_create_automatic_layout_policy
+from .generic_policy import try_create_automatic_generic_policy
 
 
 DEFAULT_RUNTIME_POLICY_REGISTRY = RuntimePolicyRegistry()
@@ -75,6 +80,31 @@ DEFAULT_RUNTIME_POLICY_REGISTRY.register(
     "cc-mm",
     try_create_automatic_matmul_policy,
     priority=100,
+)
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "cv-pipeline",
+    try_create_automatic_cv_pipeline_policy,
+    priority=90,
+)
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "vv-pointwise",
+    try_create_automatic_pointwise_policy,
+    priority=50,
+)
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "vv-reduce",
+    try_create_automatic_reduce_policy,
+    priority=40,
+)
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "vv-layout",
+    try_create_automatic_layout_policy,
+    priority=45,
+)
+DEFAULT_RUNTIME_POLICY_REGISTRY.register(
+    "generic",
+    try_create_automatic_generic_policy,
+    priority=10,
 )
 
 # Import CV autotune components
@@ -372,6 +402,7 @@ class AutoTilingTuner(Autotuner):
         :type key: List[str]
         """
         _validate_reserved_npu_option_names(arg_names)
+        self._runtime_policy_generic_autobind = False
         if runtime_policy_selector is None:
             parsed_ast = None
             try:
@@ -386,6 +417,9 @@ class AutoTilingTuner(Autotuner):
                 )
                 if automatic_policy is not None:
                     inferred_roles, runtime_policy_selector, automatic_version = automatic_policy
+                    self._runtime_policy_generic_autobind = (
+                        automatic_policy.family == "generic"
+                    )
                     if runtime_arg_roles is None:
                         runtime_arg_roles = inferred_roles
                     else:
@@ -587,6 +621,12 @@ class AutoTilingTuner(Autotuner):
         if self.runtime_policy_selector is None:
             return
         if self.runtime_arg_roles.is_empty:
+            # The generic family is the registry's bounded passthrough of
+            # last resort: declaring no roles is its contract, not an
+            # omission.  It changes no specialization and no cache identity,
+            # and its constant plan carries no per-call facts.
+            if self._runtime_policy_generic_autobind:
+                return
             raise ValueError("runtime_policy_selector requires non-empty runtime_arg_roles")
         overlap = sorted(set(self.specialize_runtime_args) & set(self.runtime_arg_roles.dynamic_names))
         if overlap:
