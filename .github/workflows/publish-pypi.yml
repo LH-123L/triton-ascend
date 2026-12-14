@@ -1,0 +1,63 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag holding the wheels to publish"
+        required: true
+        type: string
+      repo:
+        description: "owner/repo hosting the release (defaults to this repo)"
+        required: false
+        type: string
+        default: ""
+      skip_existing:
+        description: "Skip files that already exist on PyPI (PyPI rejects re-uploads)"
+        required: false
+        type: boolean
+        default: true
+
+permissions: read-all
+
+jobs:
+  publish:
+    name: Download release wheels and publish to PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Optional protection: create a "pypi" environment with required reviewers
+    # in repo Settings -> Environments to gate the actual upload.
+    environment: pypi
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Download wheels from the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ inputs.repo || github.repository }}
+        run: |
+          set -eu
+          mkdir -p dist
+          gh release download "$TAG" --repo "$REPO" --pattern '*.whl' --dir dist
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          [ "${#wheels[@]}" -gt 0 ] || { echo "No .whl assets found on release $TAG"; exit 1; }
+          # Sanity check: a wheel is a zip archive.
+          for f in "${wheels[@]}"; do
+            head -c 2 "$f" | grep -q 'PK' \
+              || { echo "Not a valid zip/wheel: $f"; exit 1; }
+          done
+          echo "Ready to publish ${#wheels[@]} wheel(s):"
+          ls -l "${wheels[@]}"
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: ${{ inputs.skip_existing }}
+          verbose: true
