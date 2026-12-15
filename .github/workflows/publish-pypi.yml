@@ -55,7 +55,10 @@ jobs:
             --jq '.[] | select(.name | endswith(".whl")) | [.name, .url] | @tsv' \
           | while IFS=$'\t' read -r name url; do
               echo "Downloading $name"
-              gh api "$url" -H "Accept: application/octet-stream" > "dist/$name"
+              if ! gh api "$url" -H "Accept: application/octet-stream" > "dist/$name"; then
+                echo "WARNING: failed to download $name (asset may still be uploading); skipping"
+                rm -f "dist/$name"
+              fi
             done
           shopt -s nullglob
           wheels=(dist/*.whl)
