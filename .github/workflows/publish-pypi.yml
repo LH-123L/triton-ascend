@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      verify_metadata:
+        description: "Run twine check on package metadata before uploading (uncheck to upload anyway)"
+        required: false
+        type: boolean
+        default: true
 
 permissions: read-all
 
@@ -77,4 +82,5 @@ jobs:
           packages-dir: dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: ${{ inputs.skip_existing }}
+          verify-metadata: ${{ inputs.verify_metadata }}
           verbose: true
