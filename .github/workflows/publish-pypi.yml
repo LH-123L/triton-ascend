@@ -34,7 +34,7 @@ jobs:
 
     steps:
 
-      - name: Download wheels from the GitHub Release
+      - name: Download wheels from the GitHub Release (published or draft)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
@@ -42,7 +42,21 @@ jobs:
         run: |
           set -eu
           mkdir -p dist
-          gh release download "$TAG" --repo "$REPO" --pattern '*.whl' --dir dist
+          # Draft releases have no git tag yet, so resolve the release via the
+          # list endpoint (includes drafts for repo-scoped tokens) by tag_name.
+          release_id="$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)"
+          if [ -z "$release_id" ]; then
+            echo "Release with tag '$TAG' not found in $REPO"
+            exit 1
+          fi
+          echo "Found release id: $release_id"
+          gh api "repos/$REPO/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.name | endswith(".whl")) | [.name, .url] | @tsv' \
+          | while IFS=$'\t' read -r name url; do
+              echo "Downloading $name"
+              gh api "$url" -H "Accept: application/octet-stream" > "dist/$name"
+            done
           shopt -s nullglob
           wheels=(dist/*.whl)
           [ "${#wheels[@]}" -gt 0 ] || { echo "No .whl assets found on release $TAG"; exit 1; }
