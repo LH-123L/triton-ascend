@@ -22,6 +22,14 @@ on:
         required: false
         type: boolean
         default: true
+      repository:
+        description: "Target repository to publish to"
+        required: false
+        type: choice
+        options:
+          - pypi
+          - testpypi
+        default: pypi
 
 permissions: read-all
 
@@ -80,7 +88,8 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          repository-url: ${{ inputs.repository == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+          password: ${{ inputs.repository == 'testpypi' && secrets.TEST_PYPI_API_TOKEN || secrets.PYPI_API_TOKEN }}
           skip-existing: ${{ inputs.skip_existing }}
           verify-metadata: ${{ inputs.verify_metadata }}
           verbose: true
