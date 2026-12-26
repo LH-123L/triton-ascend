@@ -4,7 +4,7 @@
 > 原则：**只合并打包，不做代码融合**；打包方式与 `TRITON_BUILD_TD`（Triton-Distributed）同构。
 
 关键结论：
-blade_rt包能否集成到TA包中---可行
+blade_rt包能否集成到TA包中---可行,通过TRITON_BUILD_BLADE开关控制是否构建blade
 
 问题点：
 1. 构建方面--依赖CANN\torch ，TA原有构建不依赖
