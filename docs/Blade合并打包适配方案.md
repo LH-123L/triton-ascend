@@ -2,6 +2,7 @@
 
 > 分支：`feature/bundle-blade`（基于 `origin/main-dev` @ `86b79f381`），提交 `e72122371`
 > 原则：**只合并打包，不做代码融合**；打包方式与 `TRITON_BUILD_TD`（Triton-Distributed）同构。
+
 关键结论：
 > blade_rt包能否集成到TA包中---可行
 问题点：
