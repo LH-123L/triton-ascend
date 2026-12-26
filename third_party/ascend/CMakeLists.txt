@@ -81,6 +81,10 @@ endif()
 set(TRITON_BLADE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Blade-private" CACHE PATH
     "Path to Blade-private (BladeRT) source root")
 
+# Declared here rather than in the root CMakeLists.txt: the root file is patched by
+# third_party/ascend/patch at build time, and any local edit breaks `git apply`.
+option(TRITON_BUILD_BLADE "Build BladeRT (Blade-private) and bundle it into the triton_ascend wheel" OFF)
+
 if(TRITON_BUILD_BLADE)
   if(NOT EXISTS "${TRITON_BLADE_SRC_DIR}/CMakeLists.txt")
     message(FATAL_ERROR
