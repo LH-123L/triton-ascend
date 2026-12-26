@@ -2,6 +2,13 @@
 
 > 分支：`feature/bundle-blade`（基于 `origin/main-dev` @ `86b79f381`），提交 `e72122371`
 > 原则：**只合并打包，不做代码融合**；打包方式与 `TRITON_BUILD_TD`（Triton-Distributed）同构。
+关键结论：
+> blade_rt包能否集成到TA包中---可行
+问题点：
+1.构建方面--依赖CANN\torch ，TA原有构建不依赖
+2.blade 目前只支持A5 ,TA 包不区分芯片
+3.Blade 目前pip show 查不到，ladert.__version__ 版本号回落到0.0.0
+4.TA whl总体增加2M左右，解压后增加5MB左右
 
 ## 1. 目标与范围
 
