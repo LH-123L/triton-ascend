@@ -21,7 +21,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 try:
@@ -42,6 +44,7 @@ def _set_default_env_vars():
     os.environ.setdefault("TRITON_BUILD_WITH_CLANG_LLD", "true")
     os.environ.setdefault("TRITON_BUILD_PROTON", "OFF")
     os.environ.setdefault("TRITON_BUILD_TD", "OFF")
+    os.environ.setdefault("TRITON_BUILD_BLADE", "OFF")
     os.environ.setdefault("TRITON_BUILD_NPUIR", "OFF")
     os.environ.setdefault("TRITON_WHEEL_NAME", "triton_ascend")
     os.environ.setdefault("TRITON_APPEND_CMAKE_ARGS", "-DTRITON_BUILD_UT=OFF")
@@ -400,6 +403,51 @@ def _ensure_distributed_submodule():
             raise RuntimeError(f"Triton-Distributed submodule is not {commit_id}")
 
 
+_BLADE_SRC_DIR = _REPO_ROOT / "third_party" / "ascend" / "Blade-private"
+_BLADE_REPO_URL = "https://gitcode.com/Ascend/Blade-private.git"
+# Pinned like the Triton-Distributed source above so the bundled payload is reproducible.
+_BLADE_COMMIT_ID = "d7ef289d8892aa8ba6d2d8d3270346281b069990"
+
+
+def _blade_build_enabled():
+    return os.getenv("TRITON_BUILD_BLADE", "OFF").upper() in ["ON", "1", "YES", "TRUE", "Y"]
+
+
+def _ensure_blade_submodule():
+    """Mirror ``_ensure_distributed_submodule`` for the Blade-private checkout.
+
+    Blade-private is a private repository: when no checkout is present the
+    clone needs gitcode credentials, so a pre-populated ``Blade-private``
+    directory (CI cache, manual clone) is also accepted.
+    """
+    if not _blade_build_enabled():
+        return
+    if not _BLADE_SRC_DIR.is_dir():
+        try:
+            _git_check_call_with_retry(["git", "clone", _BLADE_REPO_URL], cwd=_BLADE_SRC_DIR.parent)
+        except Exception:
+            # A clone interrupted by a network/auth failure leaves a partially
+            # populated directory; remove it so the next build retries cleanly.
+            if _BLADE_SRC_DIR.is_dir():
+                shutil.rmtree(_BLADE_SRC_DIR, ignore_errors=True)
+            raise RuntimeError(
+                f"Could not clone {_BLADE_REPO_URL} into {_BLADE_SRC_DIR}. Pre-populate that "
+                "directory with a Blade-private checkout or disable TRITON_BUILD_BLADE."
+            )
+    if _is_git_repo():
+        _add_git_safe_dir(str(_BLADE_SRC_DIR))
+        _git_check_call_with_retry(["git", "fetch", "origin"], cwd=_BLADE_SRC_DIR)
+        subprocess.check_call(["git", "checkout", _BLADE_COMMIT_ID], cwd=_BLADE_SRC_DIR)
+
+        result = subprocess.run([
+            "git",
+            "rev-parse",
+            "HEAD",
+        ], capture_output=True, text=True, cwd=_BLADE_SRC_DIR)
+        if result.stdout.strip() != _BLADE_COMMIT_ID:
+            raise RuntimeError(f"Blade-private checkout is not {_BLADE_COMMIT_ID}")
+
+
 def _copy_ascend_tools(extdir, cmake_dir):
     for rel_src, name in [
         ("third_party/ascend/bin/triton-mlir-opt", "triton-mlir-opt"),
@@ -461,6 +509,70 @@ def _copy_bishengir_payload(build_lib):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(source, destination, symlinks=True)
     print(f"Bundled BishengIR payload from {source} into {destination}")
+
+
+# Console scripts declared by Blade-private's setup.py. Blade's own dist-info is
+# not carried into the merged wheel, so they are re-declared for it.
+_BLADE_CONSOLE_SCRIPTS = [
+    "mk-skills=bladert_skills:main",
+    "mk-env=bladert.env:main",
+    "mk-install-cann=bladert.graph.install:main",
+]
+
+
+def _bundle_blade_payload(build_lib):
+    """Merge the prebuilt BladeRT payload into ``build_lib``.
+
+    Blade is packaged by its own ``setup.py bdist_wheel`` (the payload layout is
+    non-trivial: native libs, headers, cmake modules, the CANN installer and
+    the AICPU archive), so rather than re-implementing it we build that wheel
+    from the ``output/`` tree produced by the ``bladert`` CMake target and
+    unpack it next to triton. Blade's ``bladert-*.dist-info`` is dropped: the
+    triton_ascend wheel owns the metadata and re-declares the entry points
+    (see ``_build_setup_kwargs``). Blade's ``install_requires=["torch"]`` is
+    not inherited either.
+    """
+    lib_src = _BLADE_SRC_DIR / "output" / "lib"
+    if not (lib_src / "libbladert.so").is_file():
+        raise RuntimeError(
+            f"BladeRT artifacts not found under {lib_src}; the bladert CMake target "
+            "(TRITON_BUILD_BLADE=ON) must run before packaging."
+        )
+
+    dist_dir = tempfile.mkdtemp(prefix="bladert-wheel-")
+    # Same environment as Blade's scripts/build.sh: the build interpreter and
+    # no MEGA_KERNEL_HOME (a runtime workspace, not the artifact tree).
+    env = {k: v for k, v in os.environ.items() if k != "MEGA_KERNEL_HOME"}
+    env["PYTHON"] = sys.executable
+    try:
+        subprocess.check_call(
+            [sys.executable, "setup.py", "-q", "bdist_wheel", "--dist-dir", dist_dir],
+            cwd=_BLADE_SRC_DIR,
+            env=env,
+        )
+        wheels = [name for name in os.listdir(dist_dir) if name.endswith(".whl")]
+        if len(wheels) != 1:
+            raise RuntimeError(f"Expected one bladert wheel in {dist_dir}, got {wheels}")
+        with zipfile.ZipFile(os.path.join(dist_dir, wheels[0])) as wheel:
+            for member in wheel.infolist():
+                parts = Path(member.filename).parts
+                if parts and parts[0].endswith(".dist-info"):
+                    continue
+                target = Path(build_lib).joinpath(*parts)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with wheel.open(member) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                # bdist_wheel takes file modes from build_lib, so keep the ones
+                # Blade recorded (shared objects, cann/install.sh).
+                mode = member.external_attr >> 16
+                if mode:
+                    os.chmod(target, mode)
+        print(f"Bundled BladeRT payload from {wheels[0]} into {build_lib}")
+    finally:
+        shutil.rmtree(dist_dir, ignore_errors=True)
 
 
 def _get_ascend_cmake_args():
@@ -589,6 +701,10 @@ def patch_module(mod):
                 asc_extra_args.append("-DTRITON_BUILD_TD=ON")
             else:
                 asc_extra_args.append("-DTRITON_BUILD_TD=OFF")
+            if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+                asc_extra_args.append("-DTRITON_BUILD_BLADE=ON")
+            else:
+                asc_extra_args.append("-DTRITON_BUILD_BLADE=OFF")
 
             def patched_check_call(cmd, *args, **kwargs):
                 if (isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "cmake" and "--build" not in cmd):
@@ -614,6 +730,8 @@ def patch_module(mod):
         def run(self):
             super().run()
             _copy_bishengir_payload(self.build_lib)
+            if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+                _bundle_blade_payload(self.build_lib)
 
     mod.AscendBuildPy = AscendBuildPy
 
@@ -657,6 +775,8 @@ def patch_module(mod):
         if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
             yield ("triton_dist",
                    os.path.join("third_party", "ascend", "Triton-distributed-ascend", "python", "triton_dist"))
+        if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+            yield ("bladert", str(_BLADE_SRC_DIR / "bladert"))
 
     mod.get_package_dirs = get_package_dirs
 
@@ -677,6 +797,15 @@ def patch_module(mod):
                             .replace(os.sep, ".")
                         yield "triton_dist" if rel == "." \
                             else f"triton_dist.{rel}"
+        if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+            blade_pkg_root = str(_BLADE_SRC_DIR / "bladert")
+            if os.path.isdir(blade_pkg_root):
+                for dirpath, _dirnames, filenames in os.walk(blade_pkg_root):
+                    if "__init__.py" in filenames:
+                        rel = os.path.relpath(dirpath, blade_pkg_root) \
+                            .replace(os.sep, ".")
+                        yield "bladert" if rel == "." \
+                            else f"bladert.{rel}"
 
     mod.get_packages = get_packages
 
@@ -690,6 +819,11 @@ def patch_module(mod):
                                "triton_dist").resolve()
             distributed_install_dir = _REPO_ROOT / "python" / "triton_dist"
             mod.update_symlink(distributed_install_dir, distributed_dir)
+        if not external_only and \
+                mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+            mod.update_symlink(_REPO_ROOT / "python" / "bladert", (_BLADE_SRC_DIR / "bladert").resolve())
+            mod.update_symlink(_REPO_ROOT / "python" / "bladert_skills.py",
+                               (_BLADE_SRC_DIR / "bladert_skills.py").resolve())
 
     mod.add_links = add_links
 
@@ -766,12 +900,21 @@ def _build_setup_kwargs(mod, kwargs):
     kwargs["packages"] = list(mod.get_packages())
     kwargs["package_dir"] = dict(mod.get_package_dirs())
     kwargs["entry_points"] = mod.get_entry_points()
+    if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
+        # Blade's dist-info is dropped when its payload is merged, so its
+        # console scripts are re-declared here. Its package data is likewise
+        # left to that payload: without the exclusion build_py would copy
+        # Blade's git-tracked build-tree files (cpp, CMakeLists) next to it.
+        kwargs["entry_points"].setdefault("console_scripts", []).extend(_BLADE_CONSOLE_SCRIPTS)
+        kwargs["exclude_package_data"] = {
+            pkg: ["*"] for pkg in kwargs["packages"] if pkg.split(".")[0] == "bladert"
+        }
 
     return kwargs
 
 
 def prepare():
-    """Top-of-setup.py hook: defaults and optional npuir/distributed sources."""
+    """Top-of-setup.py hook: defaults and optional npuir/distributed/blade sources."""
     _set_default_env_vars()
     # OFF-mode note: the C++ plugin build needs the AscendNPU-IR source tree
     # (add_subdirectory), but only its top level (the STANDALONE_IR_ONLY
@@ -781,6 +924,7 @@ def prepare():
     # their own sources, and ON mode goes through build_npuir() below.
     _ensure_npuir_payload()
     _ensure_distributed_submodule()
+    _ensure_blade_submodule()
 
 
 def activate():

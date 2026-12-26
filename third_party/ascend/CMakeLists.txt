@@ -73,6 +73,45 @@ if(TRITON_BUILD_TD)
   endif()
 endif()
 
+# BladeRT (Blade-private) is bundled without being integrated: it keeps its own
+# CMake project (BishengIR/CANN toolchain, A5 target) and is never
+# add_subdirectory'd here, so the two builds cannot interfere. Its build.sh
+# installs into <src>/output; setup.py then merges the Blade payload into the
+# triton_ascend wheel (see third_party/ascend/build/setup_patch.py).
+set(TRITON_BLADE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Blade-private" CACHE PATH
+    "Path to Blade-private (BladeRT) source root")
+
+if(TRITON_BUILD_BLADE)
+  if(NOT EXISTS "${TRITON_BLADE_SRC_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+      "Blade-private source is not available: ${TRITON_BLADE_SRC_DIR}. "
+      "Clone it there (or set TRITON_BLADE_SRC_DIR) or disable TRITON_BUILD_BLADE.")
+  endif()
+  if(NOT DEFINED ENV{ASCEND_TOOLKIT_HOME})
+    message(FATAL_ERROR
+      "TRITON_BUILD_BLADE needs the CANN toolkit: source set_env.sh (sets ASCEND_TOOLKIT_HOME) before building.")
+  endif()
+  if(NOT Python3_FOUND)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  endif()
+
+  include(ExternalProject)
+  ExternalProject_Add(bladert
+    SOURCE_DIR "${TRITON_BLADE_SRC_DIR}"
+    PREFIX "${CMAKE_CURRENT_BINARY_DIR}/bladert"
+    DOWNLOAD_COMMAND ""
+    UPDATE_COMMAND ""
+    PATCH_COMMAND ""
+    CONFIGURE_COMMAND ""
+    BUILD_IN_SOURCE TRUE
+    # Blade's build.sh resolves the interpreter from PYTHON, so pin it to the
+    # interpreter running this build (its pybind extensions must match it).
+    BUILD_COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}" bash scripts/build.sh
+    INSTALL_COMMAND ""
+    BUILD_ALWAYS TRUE
+    USES_TERMINAL_BUILD TRUE)
+endif()
+
 option(TRITON_ASCEND_ENABLE_COSTMODEL_INPROC "Enable in-process costmodel C++ bridge" ON)
 if(TRITON_ASCEND_ENABLE_COSTMODEL_INPROC)
   set(TRITON_ASCEND_COSTMODEL_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/costmodel" CACHE PATH "Path to vendored vTriton source root")
