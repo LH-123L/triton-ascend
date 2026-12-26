@@ -87,9 +87,9 @@ TRITON_BUILD_BLADE=ON python3 setup.py bdist_wheel
 |---|---|---|
 | **打包对 CANN 的依赖** | **不依赖**：TA 构建只需预编译 LLVM、ninja、pybind11 等；bishengir 以预编译 payload 随包分发，构建期不调用 CANN 工具链 | **依赖**：CMake configure 阶段校验 `ASCEND_TOOLKIT_HOME`，缺失直接 `FATAL_ERROR`；构建机/镜像必须安装 CANN 并先 `source set_env.sh` |
 | 对 torch 的依赖 | 不依赖 | 依赖 `torch`（含 CMake 配置）和 `torch_npu`，需安装在 TA 的构建解释器中 |
-| 构建步骤 | 仅 TA 自身 CMake 工程 | 多一个串行目标 `bladert`（ninja console pool）：Blade configure → 编译 → install 到 `output/` |
+| 构建步骤 | 仅 TA 自身 CMake 工程 | 多一个串行目标 `bladert`（ninja console pool）：Blade configure → 编译（`-j 1`）→ install 到 `output/` |
 | 构建时长 | — | 首次增加 Blade 全量编译；之后为增量，但 TA 每次 `cmake --build`（`setup.py` 调用两次）都会重跑 Blade 的 configure 与增量编译 |
-| **wheel 大小** | 约 357–394 MB（本机 3.6.0 cp311 构建） | **+1.8 MB**（压缩后，约 0.5%）；安装后增加 5.3 MB、224 个文件 |
+| **wheel 大小** | 压缩 409 MB / 解压 1.35 GB（含 bishengir 编译器）；不含编译器时 114 MB / 359 MB | **+1.8 MB**（压缩后，约 0.4%）；安装后增加 4.2 MB、224 个文件 |
 | wheel 顶层内容 | `triton/`、`triton_*.dist-info` | 新增 `bladert/`、`bladert_skills.py`、`skills/`、`.agents/`、`.claude/`、`tools/profile/` |
 | 包元数据 | — | `console_scripts` 新增 `mk-skills`、`mk-env`、`mk-install-cann`；不新增 dist-info，不新增 `install_requires` |
 | CI | 现有 workflow 无需 CANN | 默认 `OFF` 不受影响；开启后需 CANN + torch，manylinux 流水线的 `auditwheel repair` 需对 CANN 库 `--exclude` |
@@ -154,7 +154,7 @@ site-packages/
 ├── triton_ascend-<ver>.dist-info/            ← TA 原有；entry_points.txt 新增 3 个 mk-* 命令
 │
 │   ── 以下为引入 Blade 后新增 ──
-├── bladert/                                  150 个文件，4.3 MB
+├── bladert/                                  150 个文件，3.8 MB
 │   ├── graph/  runtime/  builder/            Python 模块，以及 runtime/include、builder/include 头文件
 │   ├── lib/                                  libbladert.so、libbladert_builder.so、_bladert*.so、*_callback.so、native_runtime/*.o
 │   ├── cann/install.sh                       mk-install-cann 使用的安装脚本
@@ -170,7 +170,7 @@ site-packages/
 |---|---|---|---|
 | `triton/` | 有 | 不变 | TA 主体，不做任何修改 |
 | `triton_ascend-*.dist-info/entry_points.txt` | 仅 TA 命令 | 新增 `mk-skills`、`mk-env`、`mk-install-cann` | 唯一被修改的既有文件（RECORD 除外） |
-| `bladert/` | 无 | 新增，150 个文件 / 4.3 MB | Blade 包与原生产物 |
+| `bladert/` | 无 | 新增，150 个文件 / 3.8 MB | Blade 包与原生产物 |
 | `bladert_skills.py`、`skills/`、`.agents/`、`.claude/` | 无 | 新增，70 个文件 / 0.4 MB | Blade 的 skills 组件 |
 | `tools/profile/` | 无 | 新增，4 个文件 | 顶层通用目录名，不属于 `triton/tools/` |
 | `<venv>/bin/` | TA 命令 | 新增 `mk-skills`、`mk-env`、`mk-install-cann` 脚本 | 分别指向 `bladert_skills:main`、`bladert.env:main`、`bladert.graph.install:main` |
@@ -193,6 +193,14 @@ TRITON_BUILD_BLADE=ON python3 setup.py bdist_wheel
 
 源码也可手工放置：`git clone https://gitcode.com/Ascend/Blade-private.git third_party/ascend/Blade-private`（需处于 commit `d7ef289`），或通过 CMake 变量 `TRITON_BLADE_SRC_DIR` 指向其他位置。
 
+构建环境注意事项（实测）：
+
+- **LLVM 必须包含 HiF8 定义**：`main-dev` 锁定的 AscendNPU-IR 和 triton-ascend 补丁都引用 `mlir::HiFloat8Type`，仅 tablegen 可用不够，还需要生成的 `BuiltinTypes.h.inc`。本机可用的是 `/data/shared/llvm/llvm-f6ded0be-0886b17f-ubuntu-x64-full-7fa1650e`；`~/.triton/llvm/llvm-ubuntu-x64` 当前指向的 `packages/llvm-f6ded0be-3f5016d1-ubuntu24.04-x64` 不含该定义。
+- **不要把 `CXX=/usr/bin/clang-18` 导出到合并构建**：TA 自身不受影响（`setup.py` 显式指定 `clang++`），但 Blade 的独立构建会继承该变量，用 C 驱动链接 C++ 可执行文件（`tools/fake/sha256sum`）时缺少 libstdc++ 而失败。
+- **子模块**：worktree 需要先初始化 `third_party/ascend/AscendNPU-IR`，否则 CMake configure 在 `add_subdirectory` 处失败。
+- **bishengir 编译器**：TA 只在设置 `TRITON_ASCEND_BISHENGIR_PATH`（指向含 `bin/bishengir-compile`、`bin/bishengir-opt`、`lib/` 的目录）或 `TRITON_BUILD_NPUIR=ON` 时才把编译器打进 wheel；否则产出的 wheel 无法独立编译 kernel。
+- **Blade 子构建以 `-j 1` 串行执行**：Blade 开启了 `-flto`，其 `cmake --build` 在 ninja 下运行时，GNU make 的 jobserver 会触发 gcc-13 `lto-wrapper` 的内部错误（`jobserver_info::get_token`）；`-j 1` 让 make 不创建 jobserver，单独执行 `build.sh` 时不存在该问题。实测串行构建约 1 分钟。
+
 ## 7. 已知限制与后续建议
 
 1. **版本号**：合并后 `bladert.__version__` 为 `0.0.0`；如需保留真实版本，可在合并 payload 时用 Blade wheel 元数据中的版本改写 `bladert/__version__.py`（会改动 Blade 文件内容，当前未做）。
@@ -211,4 +219,5 @@ TRITON_BUILD_BLADE=ON python3 setup.py bdist_wheel
 - 包大小实测：Blade payload 压缩后 1.8 MB、解压后 5.3 MB（224 个文件）；本机 TA 3.6.0 cp311 wheel 为 357–394 MB。
 - Blade 实际构建：在 `third_party/ascend/Blade-private` 以 ExternalProject 使用的方式执行 `PYTHON=<解释器> bash scripts/build.sh`，29 秒完成，产出 `output/` 与 `dist/bladert-*.whl`。
 - 安装对比：把合并 payload 包装成 triton_ascend 风格的 wheel，与单独 bladert wheel 分别装入两个隔离 venv。文件列表一致；`python -m bladert.env`、`mk-env`、`bladert/lib` 解析、`bladert/cann/install.sh` 定位、三个入口命令均一致；差异只有 `bladert.__version__`（0.0.0 vs 0.3.2）和 `pip show bladert`。
-- 未执行完整的 TA + Blade 联合构建（triton 部分未参与上述安装对比）。
+- **完整联合构建**（`main-dev` @ `86b79f381` + 本方案，`TRITON_BUILD_BLADE=ON`，CANN 9.3.0.beta.1）：成功产出 `triton_ascend-3.6.0.post0+gitfe6f9727-cp311-cp311-linux_x86_64.whl`，压缩 409 MB、解压 1.35 GB、586 个文件。其中 `triton/` 356 个文件（含 bishengir 编译器 987.5 MB、`triton/_C` 333 MB），Blade payload 224 个文件 / 4.2 MB，dist-info 仅 `triton_ascend` 一个，`entry_points` 含 3 个 `mk-*` 命令。
+- 不设置 `TRITON_ASCEND_BISHENGIR_PATH`（且 `TRITON_BUILD_NPUIR=OFF`）时，TA 自身不会把 bishengir 编译器打进 wheel（114 MB），这是 TA 既有规则，与 Blade 无关。

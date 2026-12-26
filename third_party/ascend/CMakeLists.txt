@@ -110,7 +110,10 @@ if(TRITON_BUILD_BLADE)
     BUILD_IN_SOURCE TRUE
     # Blade's build.sh resolves the interpreter from PYTHON, so pin it to the
     # interpreter running this build (its pybind extensions must match it).
-    BUILD_COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}" bash scripts/build.sh
+    # Blade builds with -flto; when its `cmake --build` runs under ninja with a
+    # GNU make jobserver, gcc-13's lto-wrapper hits an ICE in
+    # jobserver_info::get_token(). `-j 1` keeps make from creating a jobserver.
+    BUILD_COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}" bash scripts/build.sh -j 1
     INSTALL_COMMAND ""
     BUILD_ALWAYS TRUE
     USES_TERMINAL_BUILD TRUE)

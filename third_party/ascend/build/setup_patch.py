@@ -776,7 +776,8 @@ def patch_module(mod):
             yield ("triton_dist",
                    os.path.join("third_party", "ascend", "Triton-distributed-ascend", "python", "triton_dist"))
         if mod.check_env_flag("TRITON_BUILD_BLADE", "OFF"):
-            yield ("bladert", str(_BLADE_SRC_DIR / "bladert"))
+            # package_dir must be relative to setup.py; setuptools >= 79 rejects absolute paths.
+            yield ("bladert", os.path.relpath(_BLADE_SRC_DIR / "bladert", _REPO_ROOT))
 
     mod.get_package_dirs = get_package_dirs
 
