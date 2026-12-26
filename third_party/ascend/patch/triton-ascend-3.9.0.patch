@@ -1609,11 +1609,9 @@ index c1dac70bb..3495c7af6 100644
  @_add_math_1arg_docstr("exponential")
  def exp(x, _semantic=None):
      x = _semantic.to_tensor(x)
-diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 97a7e0b95..5f6167091 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
-@@ -76,6 +76,8 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -76,6 +76,8 @@
  
      def computation_type_impl(self, a_ty: tl.dtype, a_is_scalar: bool, b_ty: tl.dtype, b_is_scalar: bool,
                                div_or_mod: bool) -> tl.dtype:
@@ -1622,7 +1620,7 @@ index 97a7e0b95..5f6167091 100644
          if a_ty in (tl.float4e2m1x2, tl.float8e8m0fnu) or b_ty in (tl.float4e2m1x2, tl.float8e8m0fnu):
              if a_ty != b_ty:
                  raise TypeError(f"Implicit promotion between {a_ty} and {b_ty} is not supported")
-@@ -252,16 +254,24 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -252,16 +254,24 @@
          rhs_sca_ty = rhs.type.scalar
          assert lhs_sca_ty == rhs_sca_ty, f"expected matching operand types, got {lhs_sca_ty} and {rhs_sca_ty}"
          assert lhs_sca_ty.is_int(), f"expected integer type, got {lhs_sca_ty}"
@@ -1657,7 +1655,7 @@ index 97a7e0b95..5f6167091 100644
  
      def add(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
              sanitize_overflow: bool) -> TensorTy:
-@@ -399,6 +409,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -399,6 +409,9 @@
                  raise TypeError("Cannot mod " + scalar_ty.__repr__() + " by " + other_scalar_ty.__repr__() + " "
                                  "because they have different signedness;"
                                  "this is unlikely to result in a useful answer. Cast them to the same signedness.")
@@ -1667,7 +1665,7 @@ index 97a7e0b95..5f6167091 100644
              if scalar_ty.is_int_signed():
                  return self.make_tensor(self.builder.create_srem(input.handle, other.handle), input.type)
              else:
-@@ -473,8 +486,18 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -473,8 +486,18 @@
          return input, other
  
      def and_(self, input: TensorTy, other: TensorTy) -> TensorTy:
@@ -1687,7 +1685,7 @@ index 97a7e0b95..5f6167091 100644
  
      def or_(self, input: TensorTy, other: TensorTy) -> TensorTy:
          input, other = self.bitwise_op_type_checking_impl(input, other)
-@@ -485,22 +508,61 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -485,22 +508,61 @@
          return self.make_tensor(self.builder.create_xor(input.handle, other.handle), input.type)
  
      def logical_and(self, input: TensorTy, other: TensorTy) -> TensorTy:
@@ -1755,7 +1753,7 @@ index 97a7e0b95..5f6167091 100644
          return self.invert(input)
  
      def lshr(self, input: TensorTy, other: TensorTy) -> TensorTy:
-@@ -524,6 +586,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -524,6 +586,9 @@
  
      def minus(self, input: TensorTy) -> TensorTy:
          input_sca_ty = input.type.scalar
@@ -1765,7 +1763,7 @@ index 97a7e0b95..5f6167091 100644
          if input_sca_ty.is_ptr():
              raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
          if input_sca_ty.is_floating():
-@@ -532,8 +597,13 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -532,8 +597,13 @@
          return self.sub(_0, input, True)
  
      def invert(self, input: TensorTy) -> TensorTy:
@@ -1780,7 +1778,7 @@ index 97a7e0b95..5f6167091 100644
              raise ValueError("wrong type argument to unary invert (" + input_sca_ty.__repr__() + ")")
          _1 = self.make_tensor(self.builder.get_all_ones_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
          return self.xor_(input, _1)
-@@ -635,8 +705,11 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -635,8 +705,11 @@
          if end <= start:
              raise ValueError("arange's end argument must be greater than the start argument")
          range = end - start
@@ -1794,7 +1792,7 @@ index 97a7e0b95..5f6167091 100644
          shape = [range]
          if ret_ty is None:
              ret_ty = tl.block_type(tl.int32, shape)
-@@ -672,6 +745,11 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -672,6 +745,11 @@
          return self.scalar_constant(value, dtype)
  
      def full(self, shape: List[int], value, dtype: tl.dtype) -> TensorTy:
@@ -1806,7 +1804,7 @@ index 97a7e0b95..5f6167091 100644
          return self.splat(self.make_scalar(value, dtype), shape)
  
  # ===----------------------------------------------------------------------===//
-@@ -860,6 +938,26 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -860,6 +938,26 @@
          src_ty = input.type
          src_sca_ty = src_ty.scalar
          dst_sca_ty = dst_ty.scalar
@@ -1833,7 +1831,7 @@ index 97a7e0b95..5f6167091 100644
          if src_sca_ty == dst_sca_ty:
              return input
          if src_ty.is_block():
-@@ -1080,6 +1178,13 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1080,6 +1178,13 @@
          if mask is None and other is not None:
              raise ValueError("`other` cannot be provided without `mask`")
  
@@ -1847,7 +1845,7 @@ index 97a7e0b95..5f6167091 100644
          # For a pointer of scalar, check the type of `mask` and `other`
          if not ptr.type.is_block():
              if mask and mask.type.is_block():
-@@ -1087,6 +1192,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1087,6 +1192,9 @@
              if other and other.type.is_block():
                  raise ValueError("Other argument cannot be block type if pointer argument is not a block")
  
@@ -1857,7 +1855,7 @@ index 97a7e0b95..5f6167091 100644
          # Make `mask` and `other` into the same shape as `ptr`
          if ptr.type.is_block():
              if mask is not None:
-@@ -1118,13 +1226,19 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1118,13 +1226,19 @@
  
          # Build IR
          if mask is None:
@@ -1870,19 +1868,32 @@ index 97a7e0b95..5f6167091 100644
 +            load_handle = self.builder.create_masked_load(ptr.handle, mask.handle, other.handle if other else None,
 +                                                          cache_policy, is_volatile)
 +
-         if is_bool:
--            ret = self.cast(ret, tl.int1)
++        if is_bool:
 +            load_handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
 +
 +        ret = self.tensor(load_handle, dst_ty)
 +        # Do not cast back to int1 when is_bool=true. We directly use the int8 tensor given by tl.load
-+        if is_bool:
+         if is_bool:
+-            ret = self.cast(ret, tl.int1)
 +            ret.was_bool_to_int8 = True
 +
          return ret
  
      def descriptor_load(self, desc: tl.tensor_descriptor_base, offsets, cache_policy) -> TensorTy:
-@@ -1627,6 +1741,10 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1590,8 +1704,10 @@
+             max_num_imprecise_acc: int, out_dtype: tl.dtype | None) -> TensorTy:
+         assert lhs.type.is_block() and rhs.type.is_block(), "dot operands must be block tensors (not scalars)"
+ 
+-        if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
+-            # All combinations of supported fp8 x fp8 are permitted
++        if (lhs.dtype.is_fp8() and rhs.dtype.is_fp8()) or \
++                (lhs.dtype.is_hif8() and rhs.dtype.is_hif8()):
++            # All combinations of supported fp8 x fp8 are permitted.
++            # Two hif8 operands are validated below before lowering.
+             pass
+         else:
+             assert lhs.dtype in (tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
+@@ -1627,6 +1743,10 @@
          if out_dtype is None:
              out_dtype = tl.float32 if acc is None else acc.type.element_ty
  
@@ -1893,7 +1904,7 @@ index 97a7e0b95..5f6167091 100644
          input_precision = self._str_to_dot_input_precision(input_precision)
  
          lhs_rank = len(lhs.shape)
-@@ -2014,12 +2132,17 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -2014,12 +2134,17 @@
          is_signed = [arg.dtype.is_int_signed() for arg in args]
          return self.make_tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
  
