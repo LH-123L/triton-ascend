@@ -8,10 +8,10 @@ on:
         required: true
         type: string
       repo:
-        description: "owner/repo hosting the release (defaults to this repo)"
+        description: "owner/repo hosting the release (defaults to triton-lang/triton-ascend)"
         required: false
         type: string
-        default: ""
+        default: "triton-lang/triton-ascend"
       skip_existing:
         description: "Skip files that already exist on PyPI (PyPI rejects re-uploads)"
         required: false
@@ -51,7 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          REPO: ${{ inputs.repo || github.repository }}
+          REPO: ${{ inputs.repo || 'triton-lang/triton-ascend' }}
         run: |
           set -eu
           mkdir -p dist
