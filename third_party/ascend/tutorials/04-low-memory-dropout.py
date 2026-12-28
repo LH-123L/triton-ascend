@@ -22,6 +22,9 @@
 """
 Low-Memory Dropout
 ==================
+
+This tutorial depends on ``tabulate`` for printing the demo table.
+Install it before running: ``pip install tabulate``
 """
 
 import tabulate
